@@ -96,12 +96,50 @@ static void test_constants(void) {
     printf("PASS: test_constants\n");
 }
 
+static void test_sideload_persistence_policy(void) {
+    /* Keychain access group rewrite policy */
+    assert(!gm_moto_should_rewrite_access_group(NULL, "TEAM123.com.user.Maps"));
+    assert(!gm_moto_should_rewrite_access_group("", "TEAM123.com.user.Maps"));
+    assert(!gm_moto_should_rewrite_access_group("TEAM123.com.user.Maps", "TEAM123.com.user.Maps"));
+    assert(gm_moto_should_rewrite_access_group("TEAM123.com.google.common.SSO", "TEAM123.com.user.Maps"));
+    assert(gm_moto_should_rewrite_access_group("EQHXZ8M8AV.com.google.Maps", "TEAM123.com.user.Maps"));
+    assert(gm_moto_should_rewrite_access_group("TEAM123.com.google.common.folsom", NULL));
+
+    /* Restricted SSO group detection */
+    assert(gm_moto_is_restricted_sso_access_group("EQHXZ8M8AV.com.google.common.SSO.restricted"));
+    assert(gm_moto_is_restricted_sso_access_group("com.google.common.SSO.restricted"));
+    assert(!gm_moto_is_restricted_sso_access_group("EQHXZ8M8AV.com.google.common.SSO"));
+    assert(!gm_moto_is_restricted_sso_access_group("TEAM123.com.user.Maps"));
+    assert(!gm_moto_is_restricted_sso_access_group(NULL));
+
+    /* App group identifier detection */
+    assert(gm_moto_is_app_group_identifier("group.com.google.Maps"));
+    assert(gm_moto_is_app_group_identifier("group.com.google.common"));
+    assert(!gm_moto_is_app_group_identifier("group."));
+    assert(!gm_moto_is_app_group_identifier("com.google.Maps"));
+    assert(!gm_moto_is_app_group_identifier(NULL));
+
+    /* App group directory sanitization */
+    char buf[64];
+    assert(gm_moto_sanitize_group_id("group.com.google.Maps", buf, sizeof(buf)));
+    assert(strcmp(buf, "group.com.google.Maps") == 0);
+    assert(gm_moto_sanitize_group_id("group.a/b:c", buf, sizeof(buf)));
+    assert(strcmp(buf, "group.a_b_c") == 0);
+    assert(!gm_moto_sanitize_group_id("../escape", buf, sizeof(buf)));
+    assert(!gm_moto_sanitize_group_id("..", buf, sizeof(buf)));
+    assert(!gm_moto_sanitize_group_id("group..evil", buf, sizeof(buf)));
+    assert(!gm_moto_sanitize_group_id("", buf, sizeof(buf)));
+    assert(!gm_moto_sanitize_group_id("group.com.google.Maps", buf, 5));
+    printf("PASS: test_sideload_persistence_policy\n");
+}
+
 int main(void) {
     test_country_normalization();
     test_mcc_mnc_normalization();
     test_country_case_preference();
     test_two_wheeler_keypaths();
     test_constants();
-    printf("ALL 5 TEST SUITES PASSED\n");
+    test_sideload_persistence_policy();
+    printf("ALL 6 TEST SUITES PASSED\n");
     return 0;
 }
