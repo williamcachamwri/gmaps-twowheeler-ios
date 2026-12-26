@@ -2,6 +2,7 @@
 #define GM_MOTO_POLICY_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -47,6 +48,31 @@ bool gm_moto_prefers_uppercase_country(const char *orig_code);
  * boolean parameter in GMSClientParametersFlagDataSource.
  */
 bool gm_moto_is_two_wheeler_keypath(const char *key_path);
+
+/*
+ * Returns true if an explicit kSecAttrAccessGroup string should be rewritten
+ * to the app's own default keychain access group (to avoid errSecMissingEntitlement
+ * -34018 on sideloaded installs while leaving ungrouped probe queries untouched).
+ */
+bool gm_moto_should_rewrite_access_group(const char *group, const char *own_group);
+
+/*
+ * Returns true if group targets Google's restricted SSO keychain group
+ * (suffix ".com.google.common.SSO.restricted" or exact "com.google.common.SSO.restricted"),
+ * so restricted queries stay isolated from normal signed-in identities.
+ */
+bool gm_moto_is_restricted_sso_access_group(const char *group);
+
+/*
+ * Returns true if suite_or_group is an iOS App Group identifier ("group.<...>").
+ */
+bool gm_moto_is_app_group_identifier(const char *suite_or_group);
+
+/*
+ * Sanitizes an App Group identifier into a safe single-segment directory name
+ * inside the app's own sandbox container (blocks path traversal and slashes).
+ */
+bool gm_moto_sanitize_group_id(const char *group_id, char *out_buf, size_t out_size);
 
 #ifdef __cplusplus
 }

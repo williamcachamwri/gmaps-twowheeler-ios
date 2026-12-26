@@ -114,3 +114,53 @@ bool gm_moto_is_two_wheeler_keypath(const char *key_path) {
     }
     return false;
 }
+
+bool gm_moto_should_rewrite_access_group(const char *group, const char *own_group) {
+    if (group == NULL || group[0] == '\0') {
+        return false;
+    }
+    if (own_group != NULL && own_group[0] != '\0' && strcmp(group, own_group) == 0) {
+        return false;
+    }
+    return true;
+}
+
+bool gm_moto_is_restricted_sso_access_group(const char *group) {
+    if (group == NULL || group[0] == '\0') {
+        return false;
+    }
+    return gm_str_has_token_suffix(group, "com.google.common.SSO.restricted");
+}
+
+bool gm_moto_is_app_group_identifier(const char *suite_or_group) {
+    if (suite_or_group == NULL) {
+        return false;
+    }
+    return strncmp(suite_or_group, "group.", 6) == 0 && suite_or_group[6] != '\0';
+}
+
+bool gm_moto_sanitize_group_id(const char *group_id, char *out_buf, size_t out_size) {
+    if (group_id == NULL || group_id[0] == '\0' || out_buf == NULL || out_size < 2) {
+        return false;
+    }
+    size_t w = 0;
+    for (size_t r = 0; group_id[r] != '\0'; r++) {
+        unsigned char ch = (unsigned char)group_id[r];
+        if (w + 1 >= out_size) {
+            return false;
+        }
+        if ((ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == '-') {
+            out_buf[w++] = (char)ch;
+        } else {
+            out_buf[w++] = '_';
+        }
+    }
+    out_buf[w] = '\0';
+    if (strcmp(out_buf, ".") == 0 || strcmp(out_buf, "..") == 0 || strstr(out_buf, "..") != NULL) {
+        return false;
+    }
+    return w > 0;
+}
