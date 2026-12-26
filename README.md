@@ -8,9 +8,9 @@ Zero third-party hook framework dependencies (no CydiaSubstrate / ElleKit requir
 
 On carrier-locked iPhones in Vietnam, SIM interposers report a foreign carrier's IMSI/MCC/MNC (for example US `310` / `us` or Japan `440` / `jp`), or iOS 16.4+ redacts `CTCarrier` to `--` / `65535`. Google Maps feeds this carrier metadata into DASH `GMMClientPropertiesRequestProto` and gRPC `GMMClientInformation` (`X-Gmm-Client-bin`), causing the server to assign a non-two-wheeler `legalCountry`, persist it under `kGMSMapsUserClientLegalCountry`, and cache `showTwoWheelerMode = NO` / `twoWheelerFeatures = NO` in `GMSClientParameters`.
 
-## Patch Architecture (5 Layers, 108 Verified Hooks)
+## Patch Architecture (6 Layers, 166 Verified Hooks)
 
-Every Google Maps hook validates the exact Objective-C method type encoding at load time before swizzling, and the hook unit is compiled with `-fno-objc-arc` to preserve exact ownership semantics across `init...` and `copy` methods.
+Every Google Maps hook validates the exact Objective-C method type encoding at load time before swizzling, and the hook units are compiled with `-fno-objc-arc` to preserve exact ownership semantics across `init...` and `copy` methods.
 
 1. **Carrier & SIM Layer**
    - Hooks `CTCarrier`, `GMSCellularInfo`, and `ULRCarrier`.
@@ -28,20 +28,27 @@ Every Google Maps hook validates the exact Objective-C method type encoding at l
    - Prevents automatic sign-out and wiped search history on sideloaded installs signed without Google's shared `com.google.common.SSO` / `com.google.common.ULR` / `com.google.common.folsom` Keychain access groups or `group.com.google.Maps` / `group.com.google.common` App Group entitlements.
    - Dynamically probes the running app's own granted Keychain access group, enables `SSOConfiguration` / `SSOKeychainHelper` `usePrivateKeychain`, sanitizes shared Keychain queries in `SSOKeychainCore`, `SSOFolsomKeychainUtils`, `SSOFolsomKeychainServiceImpl`, `ULRKeychain`, `GULKeychainUtils`, `GULKeychainStorage`, `GMSNavigationInfoFitbitStorage`, `YTMXSDKKeychain`, `GNPTINKUtils`, `CHM*`, and `GNPEncryptionConfiguration` (with `-34018` fallback and isolated `.restricted` SSO tagging).
    - Redirects unentitled `NSFileManager` / `PCCFileManagerProxyImpl` App Group containers to `<AppSandbox>/Library/Application Support/GMMotoAppGroups/<groupID>/` and unentitled `NSUserDefaults -initWithSuiteName:` App Group suites to the app's own persistent preferences domain.
+6. **Apple HIG iOS 26/27 Liquid Glass UI & Spring Motion Layer**
+   - Opts `Info.plist` into native iOS 26/27 Liquid Glass (`UIDesignRequiresCompatibility = false`) and enables internal `M3CLiquidGlass` / `GRWStyle` / `GNPPhenotypeFlagServiceImpl` glass paths.
+   - Transforms `ZENDraggableCardView`, `ZENFullscreenCardView`, `GDSStandardBottomSheetView`, `GDSGrippyView`, `AZOmniboxBackgroundView`, `GMDCOpenSearchBarView`, `AZConcreteChipView`, `MDCFloatingButton`, `M3CButton`, `AZCompassButton`, `AZWeatherButton`, `GDSAdaptableButton`, `GDSContainmentSlice*`, `AZBottomTabBar`, `AZDirectionsHeaderView`, `AZTravelModeControl`, `OGLAccountMenu*`, `GDSModalBottomSheetViewController`, and `AZSearchInProgressViewController` into native `UIGlassEffect` surfaces (with graceful system material fallback on iOS 16–25), continuous 120fps detached-to-fullscreen sheet morphing, sliding glass tab selection lens, Apple HIG systemBlue action pills, spring press physics with haptic feedback, and suppressed Material ink ripples while leaving the live Google Map canvas untouched.
 
 ## Repository Layout
 
 ```text
 .
 ├── src/
-│   ├── GMMotoPolicy.h      # Pure C carrier/country/keypath policy declarations
-│   ├── GMMotoPolicy.c      # Pure C policy implementation
-│   └── GMMotoHooks.m       # 4-layer Objective-C runtime hooks (arm64, -fno-objc-arc)
+│   ├── GMMotoPolicy.h       # Pure C carrier, country, keychain & app-group policy
+│   ├── GMMotoPolicy.c       # Pure C policy implementation
+│   ├── GMMotoHooks.m        # Layers 1-5 Objective-C runtime hooks (-fno-objc-arc)
+│   ├── GMLiquidGlassMath.h  # Pure C sheet morphing, color & spring duration math
+│   ├── GMLiquidGlassMath.c  # Pure C Liquid Glass math implementation
+│   ├── GMLiquidGlassUI.h    # Layer 6 Apple HIG Liquid Glass UI entry point
+│   └── GMLiquidGlassUI.m    # Layer 6 native UIGlassEffect UI & motion hooks
 ├── tests/
-│   └── GMMotoPolicyTests.c # Host unit tests for carrier/country/keypath rules
+│   └── GMMotoPolicyTests.c  # Host unit tests (7 suites: policy + Liquid Glass math)
 ├── scripts/
-│   ├── build.sh            # Runs unit tests and compiles signed arm64 GMapsMoto.dylib
-│   └── package.py          # Injects LC_LOAD_DYLIB into a decrypted Google Maps IPA
+│   ├── build.sh             # Runs unit tests and compiles signed arm64 GMapsMoto.dylib
+│   └── package.py           # Injects LC_LOAD_DYLIB & opts Info.plist into Liquid Glass
 ├── LICENSE
 └── README.md
 ```
