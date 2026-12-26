@@ -33,7 +33,7 @@ mkdir -p "${CACHE_DIR}" "${DYLIB_OUT_DIR}" "${DYLIB_BUILD_DIR}"
 DYLIB_PATH="${DYLIB_OUT_DIR}/GMapsMoto.dylib"
 NEEDS_DYLIB_BUILD=1
 if [[ -f "${DYLIB_PATH}" ]]; then
-    NEWEST_SRC="$(find "${REPO_ROOT}/src" "${REPO_ROOT}/tests" -type f \( -name '*.c' -o -name '*.h' -o -name '*.m' \) -newer "${DYLIB_PATH}" | head -n 1 || true)"
+    NEWEST_SRC="$(find "${REPO_ROOT}/src" "${REPO_ROOT}/tests" -type f \( -name '*.c' -o -name '*.h' -o -name '*.m' -o -name '*.swift' \) -newer "${DYLIB_PATH}" | head -n 1 || true)"
     if [[ -z "${NEWEST_SRC}" ]]; then
         NEEDS_DYLIB_BUILD=0
     fi

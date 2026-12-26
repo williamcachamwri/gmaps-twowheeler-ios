@@ -29,7 +29,7 @@ if [[ ! -f "${REPO_ROOT}/xcode/Local.xcconfig" ]]; then
 fi
 
 if [[ -z "${DEVICE_ID}" ]]; then
-    DEVICE_ID="$(xcrun devicectl list devices 2>/dev/null | awk '/available \(paired\)/ && /physical/ {print $3; exit}')"
+    DEVICE_ID="$(xcrun devicectl list devices 2>/dev/null | awk '/(connected|available \(paired\))/ && /physical/ {print $3; exit}')"
 fi
 
 if [[ -z "${DEVICE_ID}" ]]; then

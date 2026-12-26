@@ -19,6 +19,7 @@
 		A20000060000000000000001 /* GMLiquidGlassMath.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GMLiquidGlassMath.c; path = ../src/GMLiquidGlassMath.c; sourceTree = "<group>"; };
 		A20000070000000000000001 /* GMMotoHooks.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = GMMotoHooks.m; path = ../src/GMMotoHooks.m; sourceTree = "<group>"; };
 		A20000080000000000000001 /* GMMotoPolicy.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GMMotoPolicy.c; path = ../src/GMMotoPolicy.c; sourceTree = "<group>"; };
+		A20000100000000000000001 /* GMAppleMapsHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = GMAppleMapsHUD.swift; path = ../src/GMAppleMapsHUD.swift; sourceTree = "<group>"; };
 		A20000090000000000000001 /* xcode_inject.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; name = xcode_inject.sh; path = ../scripts/xcode_inject.sh; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -57,6 +58,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000050000000000000001 /* GMLiquidGlassUI.m */,
+				A20000100000000000000001 /* GMAppleMapsHUD.swift */,
 				A20000060000000000000001 /* GMLiquidGlassMath.c */,
 				A20000070000000000000001 /* GMMotoHooks.m */,
 				A20000080000000000000001 /* GMMotoPolicy.c */,
@@ -135,6 +137,7 @@
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Info.plist",
 			);
 			name = "Inject Google Maps & GMapsMoto.dylib";
 			outputFileListPaths = (

@@ -35,9 +35,45 @@
 #import "GMLiquidGlassMath.h"
 #import "GMLiquidGlassUI.h"
 
+/* SwiftUI iOS 26/27 Native Liquid Glass HUD C-ABI Bridge (src/GMAppleMapsHUD.swift) */
+typedef void (*GMVoidCallback)(void);
+extern UIView *GMSwiftHUDGetWeatherView(void);
+extern UIView *GMSwiftHUDGetControlsView(void);
+extern UIView *GMSwiftHUDGetSheetTopView(void);
+extern UIView *GMSwiftHUDGetSavedCloseView(void);
+extern void GMSwiftHUDSetCallbacks(
+    GMVoidCallback onWeather, GMVoidCallback onLayers, GMVoidCallback onLocation,
+    GMVoidCallback onSearch, GMVoidCallback onVoice, GMVoidCallback onProfile,
+    GMVoidCallback onDirections, GMVoidCallback onSaved, GMVoidCallback onExplore,
+    GMVoidCallback onRestaurant, GMVoidCallback onCoffee);
+extern void GMSwiftHUDUpdateWeather(const char *text, BOOL isNight);
+extern void GMSwiftHUDUpdateAvatar(const void *uiImage);
+extern void GMSwiftHUDSetSavedTabActive(BOOL active);
+
 static os_log_t gGlassLog = NULL;
 static atomic_int gGlassInstalledHooks = 0;
 static __thread int gGMGlassReentryDepth = 0;
+static NSMapTable<NSString *, id> *gGMRefRegistry = nil;
+static BOOL gGMSearchOverrideVisible = NO;
+static BOOL gGMSavedTabActive = NO;
+
+static void GMRegisterRef(NSString *key, id obj) {
+    if (gGMRefRegistry == nil || key == nil) {
+        return;
+    }
+    if (obj == nil) {
+        [gGMRefRegistry removeObjectForKey:key];
+    } else {
+        [gGMRefRegistry setObject:obj forKey:key];
+    }
+}
+
+static id GMGetRef(NSString *key) {
+    if (gGMRefRegistry == nil || key == nil) {
+        return nil;
+    }
+    return [gGMRefRegistry objectForKey:key];
+}
 
 /* Associated object keys */
 static const void *const kGMGlassBackdropKey = &kGMGlassBackdropKey;
@@ -79,6 +115,7 @@ static const NSInteger kGMTagGlassBackdrop = 0x676D676C; /* 'gmgl' */
 static const NSInteger kGMTagFullnessLayer = 0x676D6662; /* 'gmfb' */
 static const NSInteger kGMTagBadgeDisc     = 0x676D6264; /* 'gmbd' */
 static const NSInteger kGMTagModeLens      = 0x676D6D6C; /* 'gmml' */
+static const NSInteger kGMTagSwiftHUD      = 0x676D7377; /* 'gmsw' */
 
 typedef NS_ENUM(NSInteger, GMButtonTone) {
     GMButtonToneUnknown = 0,
@@ -225,20 +262,6 @@ static UIColor *GMAppleSecondaryPillColor(void) {
                 return [[UIColor systemBlueColor] colorWithAlphaComponent:0.22];
             }
             return [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
-        }] retain];
-    });
-    return sColor;
-}
-
-static UIColor *GMAppleTabLensColor(void) {
-    static UIColor *sColor = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sColor = [[UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-            if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                return [UIColor colorWithWhite:1.0 alpha:0.18];
-            }
-            return [UIColor colorWithWhite:0.0 alpha:0.08];
         }] retain];
     });
     return sColor;
@@ -791,6 +814,20 @@ static UIColor *GMExtractMaterialFillColor(UIView *v) {
             return lc;
         }
     }
+    /* Inspect UIButtonConfiguration's private _UISystemBackgroundView child UIView fill */
+    for (UIView *sub in v.subviews) {
+        const char *cn = class_getName([sub class]);
+        if (cn != NULL && strstr(cn, "SystemBackground") != NULL) {
+            for (UIView *inner in sub.subviews) {
+                if (inner.backgroundColor != nil && inner.backgroundColor != [UIColor clearColor]) {
+                    CGFloat r = 0, g = 0, b = 0, a = 0;
+                    if (GMExtractRGBA(inner.backgroundColor, v.traitCollection, &r, &g, &b, &a) && a > 0.05) {
+                        return inner.backgroundColor;
+                    }
+                }
+            }
+        }
+    }
     return nil;
 }
 
@@ -799,7 +836,8 @@ static GMButtonTone GMClassifyAndCacheButtonTone(UIView *v, UIColor *candidateCo
     GMButtonTone existing = cached ? (GMButtonTone)[cached integerValue] : GMButtonToneUnknown;
 
     /* Title/accessibility semantics take highest priority for Start (Green) and Exit (Red). */
-    if (GMStringContainsAny(hint, @[@"bắt đầu", @"start nav", @"bắt đầu đi", @"đi ngay"])) {
+    if (!GMStringContainsAny(hint, @[@"la bàn", @"chế độ", @"compass"]) &&
+        GMStringContainsAny(hint, @[@"bắt đầu", @"start nav", @"bắt đầu đi", @"đi ngay"])) {
         if (existing != GMButtonToneStartGreen) {
             objc_setAssociatedObject(v, kGMButtonToneKey, @(GMButtonToneStartGreen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -870,7 +908,7 @@ static void GMClearMaterialBackingLayers(UIView *v) {
         }
     }
 
-    /* 2. Directly hide MDCShapedShadowLayer._colorLayer & _shapeLayer on v.layer */
+    /* 2. Directly hide MDCShapedShadowLayer / AZShapedShadowLayer backing fill layers */
     CAShapeLayer *lcl = GMGetObjectIvar(v.layer, "_colorLayer");
     if ([lcl isKindOfClass:[CALayer class]]) {
         lcl.fillColor = NULL;
@@ -882,6 +920,12 @@ static void GMClearMaterialBackingLayers(UIView *v) {
         lsl.fillColor = NULL;
         lsl.strokeColor = NULL;
         lsl.hidden = YES;
+    }
+    CAShapeLayer *lfl = GMGetObjectIvar(v.layer, "_fillLayer");
+    if ([lfl isKindOfClass:[CALayer class]]) {
+        lfl.fillColor = NULL;
+        lfl.strokeColor = NULL;
+        lfl.hidden = YES;
     }
 
     /* 3. Hide Google's partial M3CMaterialGlassEffectView if present (prevents double glass) */
@@ -912,7 +956,8 @@ static void GMClearMaterialBackingLayers(UIView *v) {
     /* 5. Hide Material ripple / ink / shadow / UIButtonConfiguration system background subviews */
     for (UIView *sub in v.subviews) {
         if (sub.tag == kGMTagGlassBackdrop || sub.tag == kGMTagFullnessLayer ||
-            sub.tag == kGMTagBadgeDisc || sub.tag == kGMTagModeLens) {
+            sub.tag == kGMTagBadgeDisc || sub.tag == kGMTagModeLens ||
+            sub.tag == kGMTagSwiftHUD) {
             continue;
         }
         const char *cname = class_getName([sub class]);
@@ -923,6 +968,25 @@ static void GMClearMaterialBackingLayers(UIView *v) {
              strstr(cname, "SystemBackground") != NULL ||
              strstr(cname, "ButtonBackground") != NULL ||
              strstr(cname, "MaterialGlassEffectView") != NULL)) {
+            sub.hidden = YES;
+            sub.alpha = 0.0;
+        }
+    }
+}
+
+static void GMHideSystemBackgroundsInButton(UIView *btn) {
+    if (btn == nil) {
+        return;
+    }
+    btn.backgroundColor = [UIColor clearColor];
+    btn.layer.backgroundColor = NULL;
+    for (UIView *sub in btn.subviews) {
+        const char *cn = class_getName([sub class]);
+        if (cn != NULL &&
+            (strstr(cn, "SystemBackground") != NULL ||
+             strstr(cn, "ButtonBackground") != NULL ||
+             strstr(cn, "Ripple") != NULL ||
+             strstr(cn, "Ink") != NULL)) {
             sub.hidden = YES;
             sub.alpha = 0.0;
         }
@@ -959,10 +1023,10 @@ static BOOL GMIsProtectedMapOrMediaView(UIView *v) {
 }
 
 static void GMClearOpaqueNeutralBackgrounds(UIView *root, int depth) {
-    if (root == nil || depth > 5) {
+    if (root == nil || depth > 11) {
         return;
     }
-    if (GMIsProtectedMapOrMediaView(root)) {
+    if (root.tag == kGMTagSwiftHUD || GMIsProtectedMapOrMediaView(root)) {
         return;
     }
     if (depth > 0 &&
@@ -971,12 +1035,20 @@ static void GMClearOpaqueNeutralBackgrounds(UIView *root, int depth) {
         return;
     }
     if (GMColorMatchesOpaqueNeutral(root.backgroundColor, root.traitCollection)) {
-        root.backgroundColor = [UIColor clearColor];
+        const char *cn = class_getName([root class]);
+        if (cn != NULL && strcmp(cn, "_ASDisplayView") == 0 &&
+            root.layer.cornerRadius >= 12.0 && root.bounds.size.width < 360.0 && root.bounds.size.height >= 36.0) {
+            root.backgroundColor = GMAppleInsetCardColor();
+        } else {
+            root.backgroundColor = [UIColor clearColor];
+            root.layer.backgroundColor = NULL;
+        }
     }
     NSArray *subs = [root.subviews copy];
     for (UIView *sub in subs) {
         if (sub.tag == kGMTagGlassBackdrop || sub.tag == kGMTagFullnessLayer ||
-            sub.tag == kGMTagBadgeDisc || sub.tag == kGMTagModeLens) {
+            sub.tag == kGMTagBadgeDisc || sub.tag == kGMTagModeLens ||
+            sub.tag == kGMTagSwiftHUD) {
             continue;
         }
         GMClearOpaqueNeutralBackgrounds(sub, depth + 1);
@@ -1068,6 +1140,322 @@ static BOOL hook_GNP_liquidGlassSheet(id self, SEL _cmd) {
 /* 2. Draggable & Fullscreen Bottom Sheets + Grabber (120fps Apple Morphing)  */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* Apple Maps SwiftUI Liquid Glass HUD Callbacks & Synchronization            */
+/* -------------------------------------------------------------------------- */
+
+static void GMTriggerControlAction(UIView *view) {
+    if (view == nil) {
+        return;
+    }
+    if ([view isKindOfClass:[UIControl class]]) {
+        UIControl *c = (UIControl *)view;
+        if (c.allTargets.count > 0) {
+            [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return;
+        }
+    }
+    UIButton *inner = GMGetObjectIvar(view, "_button");
+    if ([inner isKindOfClass:[UIControl class]] && inner.allTargets.count > 0) {
+        [inner sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UIControl class]] && ((UIControl *)sub).allTargets.count > 0) {
+            [(UIControl *)sub sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return;
+        }
+    }
+}
+
+static void GMSwitchToBottomTabMatching(NSArray<NSString *> *keywords) {
+    id tabBar = GMGetRef(@"tabBar");
+    if (tabBar == nil || ![tabBar respondsToSelector:@selector(didTapButton:)]) {
+        return;
+    }
+    NSArray *buttons = GMGetObjectIvar(tabBar, "_tabButtons");
+    NSArray *items = GMGetObjectIvar(tabBar, "_tabItems");
+    if (![buttons isKindOfClass:[NSArray class]]) {
+        return;
+    }
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        id item = ([items isKindOfClass:[NSArray class]] && i < items.count) ? items[i] : nil;
+        if (item != nil && [item respondsToSelector:@selector(title)]) {
+            id rawTitle = ((id (*)(id, SEL))objc_msgSend)(item, @selector(title));
+            if ([rawTitle isKindOfClass:[NSString class]] &&
+                GMStringContainsAny([(NSString *)rawTitle lowercaseString], keywords)) {
+                ((void (*)(id, SEL, id))objc_msgSend)(tabBar, @selector(didTapButton:), buttons[i]);
+                return;
+            }
+        }
+    }
+    if (buttons.count > 0) {
+        ((void (*)(id, SEL, id))objc_msgSend)(tabBar, @selector(didTapButton:), buttons[0]);
+    }
+}
+
+static void GMAction_WeatherTap(void) {
+    UIView *homeHdr = GMGetRef(@"homeHeader");
+    if (homeHdr != nil && [homeHdr respondsToSelector:@selector(didTapWeather)]) {
+        ((void (*)(id, SEL))objc_msgSend)(homeHdr, @selector(didTapWeather));
+        return;
+    }
+    GMTriggerControlAction(GMGetRef(@"weatherBtn"));
+}
+
+static void GMAction_LayersTap(void) {
+    GMTriggerControlAction(GMGetRef(@"layersBtn"));
+}
+
+static void GMAction_LocationTap(void) {
+    GMTriggerControlAction(GMGetRef(@"locationBtn"));
+}
+
+static void GMAction_SearchTap(void) {
+    gGMSearchOverrideVisible = YES;
+    UIView *hdr = GMGetRef(@"topHeader");
+    if ([hdr isKindOfClass:[UIView class]]) {
+        hdr.hidden = NO;
+        hdr.alpha = 1.0;
+        hdr.userInteractionEnabled = YES;
+    }
+    UITextField *tf = GMGetRef(@"searchField");
+    if ([tf isKindOfClass:[UITextField class]]) {
+        [tf becomeFirstResponder];
+        if (!tf.isFirstResponder) {
+            [tf sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [tf sendActionsForControlEvents:UIControlEventEditingDidBegin];
+        }
+        return;
+    }
+    /* Fallback: search AZWrappingHeaderView subtree for AZTextField */
+    if ([hdr isKindOfClass:[UIView class]]) {
+        void (^__block findTF)(UIView *) = nil;
+        findTF = ^(UIView *v) {
+            if ([v isKindOfClass:[UITextField class]]) {
+                GMRegisterRef(@"searchField", v);
+                [(UITextField *)v becomeFirstResponder];
+                return;
+            }
+            for (UIView *sub in v.subviews) {
+                findTF(sub);
+            }
+        };
+        findTF(hdr);
+    }
+}
+
+static void GMAction_VoiceTap(void) {
+    GMTriggerControlAction(GMGetRef(@"voiceBtn"));
+}
+
+static void GMAction_ProfileTap(void) {
+    GMTriggerControlAction(GMGetRef(@"profileBtn"));
+}
+
+static void GMAction_DirectionsTap(void) {
+    GMTriggerControlAction(GMGetRef(@"directionsBtn"));
+}
+
+static void GMAction_SavedTap(void) {
+    gGMSavedTabActive = YES;
+    GMSwiftHUDSetSavedTabActive(YES);
+    GMSwitchToBottomTabMatching(@[@"đã lưu", @"saved", @"bạn", @"you"]);
+}
+
+static void GMAction_ExploreTap(void) {
+    gGMSavedTabActive = NO;
+    GMSwiftHUDSetSavedTabActive(NO);
+    GMSwitchToBottomTabMatching(@[@"khám phá", @"explore"]);
+}
+
+static void GMAction_RestaurantTap(void) {
+    GMTriggerControlAction(GMGetRef(@"restaurantChip"));
+}
+
+static void GMAction_CoffeeTap(void) {
+    GMTriggerControlAction(GMGetRef(@"coffeeChip"));
+}
+
+static BOOL GMCardIsHomeExploreSheet(UIView *cardView) {
+    UIView *hdr = GMGetObjectIvar(cardView, "_headerView");
+    if (![hdr isKindOfClass:[UIView class]]) {
+        return NO;
+    }
+    for (UIView *sub in hdr.subviews) {
+        const char *cn = class_getName([sub class]);
+        if (cn != NULL && strcmp(cn, "AZHomeScreenHeaderView") == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void GMSetRawHomeChromeHidden(BOOL hide) {
+    UIView *topHeader = GMGetRef(@"topHeader");
+    if ([topHeader isKindOfClass:[UIView class]]) {
+        BOOL shouldHideHeader = hide && !gGMSearchOverrideVisible;
+        topHeader.hidden = shouldHideHeader;
+        topHeader.alpha = shouldHideHeader ? 0.0 : 1.0;
+        topHeader.userInteractionEnabled = !shouldHideHeader;
+    }
+    UIView *topChips = GMGetRef(@"topChips");
+    if ([topChips isKindOfClass:[UIView class]]) {
+        topChips.hidden = hide;
+        topChips.alpha = hide ? 0.0 : 1.0;
+        topChips.userInteractionEnabled = !hide;
+    }
+    NSArray<NSString *> *fabKeys = @[@"layersBtn", @"locationBtn", @"directionsBtn"];
+    for (NSString *k in fabKeys) {
+        UIView *fab = GMGetRef(k);
+        if ([fab isKindOfClass:[UIView class]]) {
+            fab.hidden = hide;
+            fab.alpha = hide ? 0.0 : 1.0;
+            fab.userInteractionEnabled = !hide;
+        }
+    }
+    /* Hide Google Maps text watermark and stray raw buttons on map overlay when Apple Maps HUD is active */
+    UIView *mapOverlay = GMGetRef(@"mapOverlay");
+    if ([mapOverlay isKindOfClass:[UIView class]]) {
+        for (UIView *sub in mapOverlay.subviews) {
+            if (sub.tag == kGMTagSwiftHUD) {
+                continue;
+            }
+            const char *cn = class_getName([sub class]);
+            if ([sub isKindOfClass:[UIImageView class]] &&
+                sub.bounds.size.width >= 70.0 && sub.bounds.size.width <= 140.0 &&
+                sub.bounds.size.height >= 14.0 && sub.bounds.size.height <= 32.0) {
+                sub.hidden = hide;
+                sub.alpha = hide ? 0.0 : 1.0;
+            } else if (cn != NULL &&
+                       (strcmp(cn, "AZChipCollectionContentView") == 0 ||
+                        strcmp(cn, "AZFloatingButton") == 0 ||
+                        strcmp(cn, "GDSAdaptableButton") == 0)) {
+                sub.hidden = hide;
+                sub.alpha = hide ? 0.0 : 1.0;
+                sub.userInteractionEnabled = !hide;
+            }
+        }
+    }
+}
+
+static void GMSyncAppleMapsHUDForSheet(UIView *cardView,
+                                       CGRect rectInWin,
+                                       double winH,
+                                       double safeTop,
+                                       GMSheetGlassMetrics metrics,
+                                       CGFloat hInset,
+                                       CGFloat glassW) {
+    BOOL isHome = GMCardIsHomeExploreSheet(cardView);
+    UIView *sheetTopView = GMSwiftHUDGetSheetTopView();
+    UIView *savedCloseView = GMSwiftHUDGetSavedCloseView();
+    UIView *weatherView = GMSwiftHUDGetWeatherView();
+    UIView *controlsView = GMSwiftHUDGetControlsView();
+
+    if (isHome) {
+        gGMSavedTabActive = NO;
+        gGMSearchOverrideVisible = NO;
+        GMSwiftHUDSetSavedTabActive(NO);
+        GMRegisterRef(@"homeCard", cardView);
+        GMSetRawHomeChromeHidden(YES);
+
+        /* 1. Mount Apple Maps Search Bar + Avatar + "Địa điểm >" inside Home sheet */
+        if (sheetTopView != nil) {
+            sheetTopView.tag = kGMTagSwiftHUD;
+            sheetTopView.clipsToBounds = YES;
+            if (sheetTopView.superview != cardView) {
+                [cardView addSubview:sheetTopView];
+            }
+            sheetTopView.hidden = NO;
+            sheetTopView.alpha = 1.0;
+            CGFloat visibleSheetH = fmax(64.0, (CGFloat)winH - rectInWin.origin.y - (CGFloat)(metrics.bottom_inset * 1.25));
+            CGFloat topH = fmin(198.0, fmax(48.0, visibleSheetH - 20.0));
+            CGRect topF = CGRectMake(hInset, 18.0, glassW, topH);
+            if (!CGRectEqualToRect(sheetTopView.frame, topF)) {
+                sheetTopView.frame = topF;
+            }
+            [cardView bringSubviewToFront:sheetTopView];
+        }
+        if (savedCloseView != nil && savedCloseView.superview == cardView) {
+            savedCloseView.hidden = YES;
+        }
+
+        /* 2. Keep ZENCardHeaderView anchored at y=0 (height=220 via desiredHeaderViewHeight)
+         * so ZENDraggableCardView._panGestureRecognizer natively receives ALL swipe-up/down gestures! */
+        UIView *hdr = GMGetObjectIvar(cardView, "_headerView");
+        if ([hdr isKindOfClass:[UIView class]]) {
+            for (UIView *sub in hdr.subviews) {
+                const char *cn = class_getName([sub class]);
+                if (cn != NULL && strcmp(cn, "AZHomeScreenHeaderView") == 0) {
+                    sub.hidden = YES;
+                    sub.alpha = 0.0;
+                }
+            }
+        }
+        CGFloat sheetVisibleH = (CGFloat)winH - rectInWin.origin.y;
+        CGFloat feedRevealAlpha = fmax(0.0, fmin(1.0, (sheetVisibleH - 270.0) / 52.0));
+        UIView *sv = GMGetObjectIvar(cardView, "_scrollableView");
+        if ([sv isKindOfClass:[UIView class]]) {
+            sv.alpha = feedRevealAlpha;
+        }
+
+        /* 3. Mount Top-Left Weather Pill & Right-Edge Vertical Liquid Glass Capsule on map overlay */
+        UIView *mapOverlay = GMGetRef(@"mapOverlay");
+        if ([mapOverlay isKindOfClass:[UIView class]]) {
+            CGFloat hudAlpha = (CGFloat)fmax(0.0, fmin(1.0, 1.0 - metrics.expansion * 1.8));
+            if (weatherView != nil) {
+                weatherView.tag = kGMTagSwiftHUD;
+                if (weatherView.superview != mapOverlay) {
+                    [mapOverlay addSubview:weatherView];
+                }
+                weatherView.hidden = (hudAlpha < 0.02);
+                weatherView.alpha = hudAlpha;
+                CGRect wf = CGRectMake(16.0, (CGFloat)safeTop + 4.0, 88.0, 34.0);
+                if (!CGRectEqualToRect(weatherView.frame, wf)) {
+                    weatherView.frame = wf;
+                }
+            }
+            if (controlsView != nil) {
+                controlsView.tag = kGMTagSwiftHUD;
+                if (controlsView.superview != mapOverlay) {
+                    [mapOverlay addSubview:controlsView];
+                }
+                controlsView.hidden = (hudAlpha < 0.02);
+                controlsView.alpha = hudAlpha;
+                CGFloat ctrlW = 44.0;
+                CGFloat ctrlH = 89.0;
+                CGFloat screenW = mapOverlay.bounds.size.width > 100.0 ? mapOverlay.bounds.size.width : 390.0;
+                CGFloat desiredY = (CGFloat)rectInWin.origin.y - 14.0 - ctrlH;
+                CGFloat clampedY = fmax((CGFloat)safeTop + 10.0, fmin((CGFloat)winH - 180.0, desiredY));
+                CGRect cf = CGRectMake(screenW - ctrlW - 14.0, clampedY, ctrlW, ctrlH);
+                if (!CGRectEqualToRect(controlsView.frame, cf)) {
+                    controlsView.frame = cf;
+                }
+            }
+        }
+    } else {
+        if (sheetTopView != nil && sheetTopView.superview == cardView) {
+            sheetTopView.hidden = YES;
+        }
+        /* If inside Saved ("Đã lưu") sheet, provide Apple Maps circular Liquid Glass X button (frame_03) */
+        if (gGMSavedTabActive && savedCloseView != nil) {
+            savedCloseView.tag = kGMTagSwiftHUD;
+            if (savedCloseView.superview != cardView) {
+                [cardView addSubview:savedCloseView];
+            }
+            savedCloseView.hidden = NO;
+            savedCloseView.alpha = 1.0;
+            CGRect closeF = CGRectMake(hInset + glassW - 36.0 - 16.0, 16.0, 36.0, 36.0);
+            if (!CGRectEqualToRect(savedCloseView.frame, closeF)) {
+                savedCloseView.frame = closeF;
+            }
+            [cardView bringSubviewToFront:savedCloseView];
+        } else if (savedCloseView != nil && savedCloseView.superview == cardView) {
+            savedCloseView.hidden = YES;
+        }
+    }
+}
+
 static void GMUpdateDraggableSheetGlass(UIView *cardView) {
     if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
         cardView == nil || cardView.bounds.size.width < 100.0 || cardView.bounds.size.height < 40.0) {
@@ -1112,11 +1500,12 @@ static void GMUpdateDraggableSheetGlass(UIView *cardView) {
     }
 
     CGRect bounds = cardView.bounds;
-    CGFloat hInset = (CGFloat)(metrics.horizontal_inset * 0.75); /* 6pt floating -> 0pt fullscreen */
-    CGFloat bInset = (CGFloat)metrics.bottom_inset;
-    CGRect glassFrame = CGRectMake(hInset, 0.0,
-                                   fmax(0.0, bounds.size.width - hInset * 2.0),
-                                   fmax(0.0, bounds.size.height - bInset));
+    CGFloat hInset = (CGFloat)metrics.horizontal_inset; /* 8pt floating -> 0pt fullscreen */
+    CGFloat bInset = (CGFloat)(metrics.bottom_inset * 1.25); /* 10pt bottom float -> 0pt fullscreen */
+    CGFloat glassW = fmax(0.0, bounds.size.width - hInset * 2.0);
+    /* Clamp glass backdrop height to the on-screen visible area so bottom corners round & float like Apple Maps! */
+    CGFloat visibleH = fmin(bounds.size.height, fmax(84.0, (CGFloat)winH - rectInWin.origin.y - bInset));
+    CGRect glassFrame = CGRectMake(hInset, 0.0, glassW, visibleH);
 
     if (!CGRectEqualToRect(glassView.frame, glassFrame)) {
         glassView.frame = glassFrame;
@@ -1129,14 +1518,11 @@ static void GMUpdateDraggableSheetGlass(UIView *cardView) {
     }
     fullnessView.alpha = (CGFloat)metrics.fullness_alpha;
 
-    Ivar scrollIvar = class_getInstanceVariable([cardView class], "_scrollableView");
-    if (scrollIvar != NULL) {
-        UIView *sv = object_getIvar(cardView, scrollIvar);
-        if ([sv isKindOfClass:[UIView class]]) {
-            sv.layer.cornerRadius = radius;
-            sv.layer.cornerCurve = kCACornerCurveContinuous;
-            sv.clipsToBounds = YES;
-        }
+    UIView *sv = GMGetObjectIvar(cardView, "_scrollableView");
+    if ([sv isKindOfClass:[UIView class]]) {
+        sv.layer.cornerRadius = radius;
+        sv.layer.cornerCurve = kCACornerCurveContinuous;
+        sv.clipsToBounds = YES;
     }
 
     if (!GMHasNativeUIGlassEffect()) {
@@ -1147,6 +1533,8 @@ static void GMUpdateDraggableSheetGlass(UIView *cardView) {
     cardView.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(cardView);
     GMClearOpaqueNeutralBackgrounds(cardView, 0);
+
+    GMSyncAppleMapsHUDForSheet(cardView, rectInWin, winH, safeTop, metrics, hInset, glassW);
     gGMGlassReentryDepth--;
 }
 
@@ -1155,6 +1543,8 @@ static void (*orig_ZENDraggableCardView_setFrame)(id, SEL, CGRect) = NULL;
 static double (*orig_ZENDraggableCardView_cornerRadius)(id, SEL) = NULL;
 static void (*orig_ZENDraggableCardView_setBg)(id, SEL, id) = NULL;
 static void (*orig_ZENDraggableCardView_updateContentPos)(id, SEL, double) = NULL;
+static double (*orig_ZENDraggableCardView_desiredHeaderH)(id, SEL) = NULL;
+static BOOL (*orig_ZENDraggableCardView_shouldReceiveTouch)(id, SEL, id, id) = NULL;
 static void (*orig_ZENFullscreenCardView_layout)(id, SEL) = NULL;
 static void (*orig_ZENCardHeaderView_layout)(id, SEL) = NULL;
 static void (*orig_ZENCardHeaderView_updateDivider)(id, SEL) = NULL;
@@ -1182,6 +1572,23 @@ static void hook_ZENDraggableCardView_setBg(id self, SEL _cmd, id color) {
 static void hook_ZENDraggableCardView_updateContentPos(id self, SEL _cmd, double pos) {
     orig_ZENDraggableCardView_updateContentPos(self, _cmd, pos);
     GMUpdateDraggableSheetGlass((UIView *)self);
+}
+
+static double hook_ZENDraggableCardView_desiredHeaderH(id self, SEL _cmd) {
+    if ([NSThread isMainThread] && GMCardIsHomeExploreSheet((UIView *)self)) {
+        return 216.0;
+    }
+    return orig_ZENDraggableCardView_desiredHeaderH(self, _cmd);
+}
+
+static BOOL hook_ZENDraggableCardView_shouldReceiveTouch(id self, SEL _cmd, id recognizer, id touch) {
+    if ([NSThread isMainThread] && GMCardIsHomeExploreSheet((UIView *)self)) {
+        id pan = GMGetObjectIvar(self, "_panGestureRecognizer");
+        if (pan != nil && recognizer == pan) {
+            return YES; /* Always allow smooth vertical swipe up/down across Apple Maps sheet header */
+        }
+    }
+    return orig_ZENDraggableCardView_shouldReceiveTouch(self, _cmd, recognizer, touch);
 }
 
 static void hook_ZENFullscreenCardView_layout(id self, SEL _cmd) {
@@ -1240,13 +1647,10 @@ static void hook_ZENCardHeaderView_layout(id self, SEL _cmd) {
 
 static void hook_ZENCardHeaderView_updateDivider(id self, SEL _cmd) {
     orig_ZENCardHeaderView_updateDivider(self, _cmd);
-    Ivar iv = class_getInstanceVariable([self class], "_headerDivider");
-    if (iv != NULL) {
-        UIView *div = object_getIvar(self, iv);
-        if ([div isKindOfClass:[UIView class]]) {
-            div.backgroundColor = [UIColor separatorColor];
-            div.alpha = 0.28;
-        }
+    UIView *div = GMGetObjectIvar(self, "_headerDivider");
+    if ([div isKindOfClass:[UIView class]]) {
+        div.hidden = YES;
+        div.alpha = 0.0;
     }
 }
 
@@ -1578,6 +1982,12 @@ static void GMStyleLiquidGlassChip(UIControl *chip) {
 
 static void hook_AZChip_layout(id self, SEL _cmd) {
     orig_AZChip_layout(self, _cmd);
+    NSString *hint = GMJoinedLabelHint((UIView *)self);
+    if (GMStringContainsAny(hint, @[@"nhà hàng", @"restaurant"])) {
+        GMRegisterRef(@"restaurantChip", self);
+    } else if (GMStringContainsAny(hint, @[@"cà phê", @"coffee", @"cafe"])) {
+        GMRegisterRef(@"coffeeChip", self);
+    }
     GMStyleLiquidGlassChip((UIControl *)self);
 }
 
@@ -1702,6 +2112,23 @@ static void GMStyleFloatingMapControl(UIView *btn, BOOL allowSymbolSwap) {
 
 static void hook_MDCFloatingButton_layout(id self, SEL _cmd) {
     orig_MDCFloatingButton_layout(self, _cmd);
+    UIView *v = (UIView *)self;
+    const char *parentName = v.superview ? class_getName([v.superview class]) : "";
+    if (strstr(parentName, "AZTouchForwarderView") != NULL) {
+        GMRegisterRef(@"mapOverlay", v.superview);
+        NSString *hint = GMJoinedLabelHint(v);
+        if (GMStringContainsAny(hint, @[@"giao thông", @"lớp", @"loại bản đồ", @"map type", @"layers"]) ||
+            (v.bounds.size.width <= 46.0 && v.frame.origin.y < 240.0)) {
+            GMRegisterRef(@"layersBtn", v);
+            UIView *homeCard = GMGetRef(@"homeCard");
+            if (homeCard != nil && homeCard.window != nil) {
+                v.hidden = YES;
+                v.alpha = 0.0;
+                v.userInteractionEnabled = NO;
+                return;
+            }
+        }
+    }
     static Class sCompassClass = Nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ sCompassClass = objc_getClass("AZCompassButton"); });
@@ -1709,7 +2136,7 @@ static void hook_MDCFloatingButton_layout(id self, SEL _cmd) {
         return; /* Styled once after AZCompassButton finishes layoutSubviews */
     }
     BOOL isCompass = [NSStringFromClass([self class]) rangeOfString:@"Compass"].location != NSNotFound;
-    GMStyleFloatingMapControl((UIView *)self, !isCompass);
+    GMStyleFloatingMapControl(v, !isCompass);
 }
 
 static BOOL GMIsFloatingM3CButton(UIView *v) {
@@ -1850,7 +2277,29 @@ static void hook_GDSAdaptableButton_layout(id self, SEL _cmd) {
         hint = GMJoinedLabelHint(innerBtn);
     }
 
-    /* Extract true pre-styled color from _backgroundView / _customBackgroundView / _button */
+    /* Register map-overlay Directions & Compass/Location FABs so Apple Maps HUD drives them directly! */
+    const char *parentName = v.superview ? class_getName([v.superview class]) : "";
+    if (strstr(parentName, "AZTouchForwarderView") != NULL) {
+        GMRegisterRef(@"mapOverlay", v.superview);
+        BOOL isHomeMapFab = NO;
+        if (GMStringContainsAny(hint, @[@"đường đi", @"chỉ đường", @"direction"])) {
+            GMRegisterRef(@"directionsBtn", v);
+            isHomeMapFab = YES;
+        } else if (GMStringContainsAny(hint, @[@"la bàn", @"compass", @"vị trí", @"location", @"định vị"])) {
+            GMRegisterRef(@"locationBtn", v);
+            isHomeMapFab = YES;
+        }
+        UIView *homeCard = GMGetRef(@"homeCard");
+        if (isHomeMapFab && homeCard != nil && homeCard.window != nil) {
+            v.hidden = YES;
+            v.alpha = 0.0;
+            v.userInteractionEnabled = NO;
+            gGMGlassReentryDepth--;
+            return;
+        }
+    }
+
+    /* Extract true pre-styled color BEFORE hiding _UISystemBackgroundView inside innerBtn! */
     UIColor *rawColor = nil;
     if (bgView != nil) rawColor = GMExtractMaterialFillColor(bgView);
     if (rawColor == nil && customBg != nil) rawColor = GMExtractMaterialFillColor(customBg);
@@ -1864,6 +2313,9 @@ static void hook_GDSAdaptableButton_layout(id self, SEL _cmd) {
     v.layer.borderWidth = 0.0;
     GMStripMaterialShadows(v);
     GMRemoveGlassBackdropIfAny(v);
+    if (innerBtn != nil) {
+        GMHideSystemBackgroundsInButton(innerBtn);
+    }
 
     if (customBg != nil) {
         customBg.backgroundColor = [UIColor clearColor];
@@ -1993,30 +2445,6 @@ static void (*orig_AZTabBtn_setHighlighted)(id, SEL, BOOL) = NULL;
 static void (*orig_AZTabBtn_updateTint)(id, SEL) = NULL;
 static id (*orig_AZTabItem_icon)(id, SEL) = NULL;
 static id (*orig_AZTabItem_selectedIcon)(id, SEL) = NULL;
-
-static BOOL GMIsContributeTabItem(id tabBar, id item) {
-    if (item == nil) {
-        return NO;
-    }
-    /* 1. Exact ivar identity match against AZBottomTabBarController._contributeTabBarItem */
-    if (tabBar != nil && [tabBar respondsToSelector:@selector(delegate)]) {
-        id del = ((id (*)(id, SEL))objc_msgSend)(tabBar, @selector(delegate));
-        if (del != nil && GMGetObjectIvar(del, "_contributeTabBarItem") == item) {
-            return YES;
-        }
-    }
-    /* 2. Fallback localized title check */
-    if ([item respondsToSelector:@selector(title)]) {
-        id rawTitle = ((id (*)(id, SEL))objc_msgSend)(item, @selector(title));
-        if ([rawTitle isKindOfClass:[NSString class]]) {
-            NSString *t = [(NSString *)rawTitle lowercaseString];
-            if (GMStringContainsAny(t, @[@"đóng góp", @"contribute"])) {
-                return YES;
-            }
-        }
-    }
-    return NO;
-}
 
 static UIImage *GMAppleTabIconForItem(id item, BOOL selected) {
     if (![NSThread isMainThread] || item == nil || ![item respondsToSelector:@selector(title)]) {
@@ -2153,115 +2581,27 @@ static void GMAnimateTabSelectionLens(UIView *tabBar, BOOL animated) {
     }
 }
 
+static double (*orig_AZBottomTabBarCtrl_tabBarHeight)(id, SEL) = NULL;
+
+static double hook_AZBottomTabBarCtrl_tabBarHeight(id self, SEL _cmd) {
+    (void)self; (void)_cmd; (void)orig_AZBottomTabBarCtrl_tabBarHeight;
+    /* Keep resting Home sheet at Apple Maps' mid-floating height (~270pt visible) while AZBottomTabBar stays hidden! */
+    return 125.0;
+}
+
 static void hook_AZBottomTabBar_layout(id self, SEL _cmd) {
     orig_AZBottomTabBar_layout(self, _cmd);
     if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
         return;
     }
     gGMGlassReentryDepth++;
+    GMRegisterRef(@"tabBar", self);
     UIView *bar = (UIView *)self;
-    CGRect bounds = bar.bounds;
-    if (bounds.size.width < 120.0 || bounds.size.height < 40.0) {
-        gGMGlassReentryDepth--;
-        return;
-    }
-
-    bar.opaque = NO;
-    bar.backgroundColor = [UIColor clearColor];
-    bar.layer.backgroundColor = NULL;
-    GMStripMaterialShadows(bar);
-    if (bar.superview != nil && GMColorMatchesOpaqueNeutral(bar.superview.backgroundColor, bar.traitCollection)) {
-        bar.superview.backgroundColor = [UIColor clearColor];
-    }
-
-    Ivar shadowIvar = class_getInstanceVariable([self class], "_shadowView");
-    if (shadowIvar != NULL) {
-        UIView *shadow = object_getIvar(self, shadowIvar);
-        if ([shadow isKindOfClass:[UIView class]]) {
-            shadow.hidden = YES;
-        }
-    }
-
-    UIVisualEffectView *capsule = objc_getAssociatedObject(bar, kGMTabGlassCapsuleKey);
-    UIView *lens = objc_getAssociatedObject(bar, kGMTabSelectionLensKey);
-    if (capsule == nil || capsule.superview != bar) {
-        UIVisualEffect *eff = GMCreateGlassEffect(0 /* Regular */, YES, nil);
-        capsule = [[[UIVisualEffectView alloc] initWithEffect:eff] autorelease];
-        capsule.userInteractionEnabled = NO;
-        capsule.tag = kGMTagGlassBackdrop;
-        capsule.clipsToBounds = YES;
-        capsule.layer.cornerCurve = kCACornerCurveContinuous;
-        [bar insertSubview:capsule atIndex:0];
-        objc_setAssociatedObject(bar, kGMTabGlassCapsuleKey, capsule, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-        lens = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
-        lens.userInteractionEnabled = NO;
-        lens.backgroundColor = GMAppleTabLensColor();
-        lens.layer.cornerCurve = kCACornerCurveContinuous;
-        lens.clipsToBounds = YES;
-        [capsule.contentView addSubview:lens];
-        objc_setAssociatedObject(bar, kGMTabSelectionLensKey, lens, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    if ([bar.subviews firstObject] != capsule) {
-        [bar sendSubviewToBack:capsule];
-    }
-
-    /* Hide Contribute tab button visually while keeping _tabItems/_tabButtons indices 100% aligned! */
-    Ivar btnsIvar = class_getInstanceVariable([self class], "_tabButtons");
-    NSArray *buttons = (btnsIvar != NULL) ? object_getIvar(self, btnsIvar) : nil;
-    Ivar itemsIvar = class_getInstanceVariable([self class], "_tabItems");
-    NSArray *items = (itemsIvar != NULL) ? object_getIvar(self, itemsIvar) : nil;
-
-    NSMutableArray *visibleButtons = [NSMutableArray arrayWithCapacity:[buttons count]];
-    for (NSUInteger i = 0; i < [buttons count]; i++) {
-        id obj = buttons[i];
-        if (![obj isKindOfClass:[UIView class]]) {
-            continue;
-        }
-        UIView *btn = (UIView *)obj;
-        id item = (items != nil && i < [items count]) ? items[i] : nil;
-        if ([buttons count] > 2 && GMIsContributeTabItem(self, item)) {
-            btn.hidden = YES;
-            btn.alpha = 0.0;
-            btn.userInteractionEnabled = NO;
-            btn.frame = CGRectZero;
-        } else {
-            btn.hidden = NO;
-            btn.alpha = 1.0;
-            btn.userInteractionEnabled = YES;
-            [visibleButtons addObject:btn];
-        }
-    }
-
-    NSUInteger count = [visibleButtons count];
-    /* Compact sleek floating glass capsule (like Apple Maps bottom floating pill!) */
-    CGFloat safeBottom = bar.safeAreaInsets.bottom;
-    CGFloat capsuleH = 56.0;
-    CGFloat maxCapsuleW = (count <= 2) ? 248.0 : (bounds.size.width - 36.0);
-    CGFloat capsuleW = fmin(maxCapsuleW, fmax(196.0, bounds.size.width - 36.0));
-    CGFloat capsuleY = fmax(2.0, bounds.size.height - safeBottom - capsuleH - 4.0);
-    capsule.frame = CGRectMake((bounds.size.width - capsuleW) * 0.5, capsuleY, capsuleW, capsuleH);
-    capsule.layer.cornerRadius = capsuleH * 0.5;
-    if (!GMHasNativeUIGlassEffect()) {
-        capsule.layer.borderWidth = 0.5;
-        capsule.layer.borderColor = GMAppleGlassHairlineColor(0.26).CGColor;
-    }
-
-    if (count > 0) {
-        CGFloat innerPad = 6.0;
-        CGFloat itemW = (capsuleW - innerPad * 2.0) / (CGFloat)count;
-        for (NSUInteger i = 0; i < count; i++) {
-            UIView *btn = visibleButtons[i];
-            GMStripQTMTabButtonBackgroundCore(btn);
-            btn.frame = CGRectMake(capsule.frame.origin.x + innerPad + itemW * (CGFloat)i,
-                                   capsule.frame.origin.y,
-                                   itemW,
-                                   capsuleH);
-        }
-    }
-
-    GMAnimateTabSelectionLens(bar, NO);
+    /* Keep _tabItems & _tabButtons intact (zero NSRangeException) while hiding the bar completely
+     * so nothing overlaps cards — Saved/Explore switching is driven by Apple Maps' in-sheet UI! */
+    bar.hidden = YES;
+    bar.alpha = 0.0;
+    bar.userInteractionEnabled = NO;
     gGMGlassReentryDepth--;
 }
 
@@ -2270,8 +2610,16 @@ static void hook_AZBottomTabBar_setSelected(id self, SEL _cmd, id item) {
     if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
         return;
     }
-    GMTriggerLightHaptic();
-    GMAnimateTabSelectionLens((UIView *)self, YES);
+    GMRegisterRef(@"tabBar", self);
+    BOOL isSaved = NO;
+    if (item != nil && [item respondsToSelector:@selector(title)]) {
+        id rawTitle = ((id (*)(id, SEL))objc_msgSend)(item, @selector(title));
+        if ([rawTitle isKindOfClass:[NSString class]]) {
+            isSaved = GMStringContainsAny([(NSString *)rawTitle lowercaseString], @[@"đã lưu", @"saved", @"bạn", @"you"]);
+        }
+    }
+    gGMSavedTabActive = isSaved;
+    GMSwiftHUDSetSavedTabActive(isSaved);
 }
 
 static void hook_AZTabBtn_layout(id self, SEL _cmd) {
@@ -2489,6 +2837,10 @@ static void hook_AZDirHeader_layout(id self, SEL _cmd) {
         return;
     }
     gGMGlassReentryDepth++;
+    UIView *wv = GMSwiftHUDGetWeatherView();
+    if (wv != nil) wv.hidden = YES;
+    UIView *cv = GMSwiftHUDGetControlsView();
+    if (cv != nil) cv.hidden = YES;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
@@ -2797,6 +3149,10 @@ static void (*orig_GMSNOverlayBtn_layout)(id, SEL) = NULL;
 
 static void hook_GMSNavHeader_layout(id self, SEL _cmd) {
     orig_GMSNavHeader_layout(self, _cmd);
+    UIView *wv = GMSwiftHUDGetWeatherView();
+    if (wv != nil) wv.hidden = YES;
+    UIView *cv = GMSwiftHUDGetControlsView();
+    if (cv != nil) cv.hidden = YES;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
@@ -3003,6 +3359,10 @@ static void GMStyleLiquidGlassSearchScreenVC(UIViewController *vc) {
         return;
     }
     gGMGlassReentryDepth++;
+    UIView *wv = GMSwiftHUDGetWeatherView();
+    if (wv != nil) wv.hidden = YES;
+    UIView *cv = GMSwiftHUDGetControlsView();
+    if (cv != nil) cv.hidden = YES;
     UIView *v = vc.view;
     v.backgroundColor = [UIColor clearColor];
     UIVisualEffectView *gv = GMEnsureGlassBackdrop(v, NO, nil, 0.0);
@@ -3080,6 +3440,202 @@ static void hook_GDSModalSheetVC_layout(id self, SEL _cmd) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* 12. AsyncDisplayKit Feed Transparency, Weather/Avatar Sync & Top Scrim Fix */
+/* -------------------------------------------------------------------------- */
+
+static void (*orig_ASCell_layout)(id, SEL) = NULL;
+static void (*orig_AZAsyncCV_layout)(id, SEL) = NULL;
+static void (*orig_AZStaticWeather_layout)(id, SEL) = NULL;
+static void (*orig_AZStaticWeather_setConfig)(id, SEL, id) = NULL;
+static void (*orig_AZHomeHeader_layout)(id, SEL) = NULL;
+static void (*orig_AZWrappingHeader_layout)(id, SEL) = NULL;
+static void (*orig_AZChipContent_layout)(id, SEL) = NULL;
+static void (*orig_OGLProfileDisc_layout)(id, SEL) = NULL;
+static void (*orig_GDSScrim_updateColors)(id, SEL) = NULL;
+
+static void hook_ASCell_layout(id self, SEL _cmd) {
+    orig_ASCell_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    UIView *v = (UIView *)self;
+    if (!GMViewHasGlassSheetAncestor(v)) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
+}
+
+static void hook_AZAsyncCV_layout(id self, SEL _cmd) {
+    orig_AZAsyncCV_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    UIView *v = (UIView *)self;
+    if (!GMViewHasGlassSheetAncestor(v)) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    v.backgroundColor = [UIColor clearColor];
+    UIView *lg = GMGetObjectIvar(self, "_leftGradient");
+    if ([lg isKindOfClass:[UIView class]]) lg.hidden = YES;
+    UIView *rg = GMGetObjectIvar(self, "_rightGradient");
+    if ([rg isKindOfClass:[UIView class]]) rg.hidden = YES;
+    GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
+}
+
+static void GMSyncStaticWeatherButton(UIView *v) {
+    if (v == nil) {
+        return;
+    }
+    GMRegisterRef(@"weatherBtn", v);
+    NSString *tempTxt = GMGetObjectIvar(v, "_currentWeatherText");
+    if (![tempTxt isKindOfClass:[NSString class]] || tempTxt.length == 0) {
+        UIButton *contents = GMGetObjectIvar(v, "_currentWeatherButtonContents");
+        if ([contents isKindOfClass:[UIButton class]]) {
+            tempTxt = contents.currentTitle ?: contents.titleLabel.text;
+        }
+    }
+    if ([tempTxt isKindOfClass:[NSString class]] && tempTxt.length > 0) {
+        BOOL isDark = (v.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+        GMSwiftHUDUpdateWeather([tempTxt UTF8String], isDark);
+    }
+    v.hidden = YES;
+    v.alpha = 0.0;
+}
+
+static void hook_AZStaticWeather_layout(id self, SEL _cmd) {
+    orig_AZStaticWeather_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMSyncStaticWeatherButton((UIView *)self);
+    gGMGlassReentryDepth--;
+}
+
+static void hook_AZStaticWeather_setConfig(id self, SEL _cmd, id config) {
+    orig_AZStaticWeather_setConfig(self, _cmd, config);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMSyncStaticWeatherButton((UIView *)self);
+    gGMGlassReentryDepth--;
+}
+
+static void hook_AZHomeHeader_layout(id self, SEL _cmd) {
+    orig_AZHomeHeader_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMRegisterRef(@"homeHeader", self);
+    UIView *wb = GMGetObjectIvar(self, "_weatherButton");
+    if ([wb isKindOfClass:[UIView class]]) {
+        wb.hidden = YES;
+        wb.alpha = 0.0;
+    }
+    gGMGlassReentryDepth--;
+}
+
+static void GMScanTopHeaderControls(UIView *root, int depth) {
+    if (root == nil || depth > 5) {
+        return;
+    }
+    const char *cn = class_getName([root class]);
+    if (cn != NULL) {
+        if (strcmp(cn, "AZTextField") == 0) {
+            GMRegisterRef(@"searchField", root);
+        } else if (strcmp(cn, "OGLAccountParticleDiscButton") == 0) {
+            GMRegisterRef(@"profileBtn", root);
+        } else if ([root isKindOfClass:[UIButton class]]) {
+            NSString *hint = GMJoinedLabelHint(root);
+            if (GMStringContainsAny(hint, @[@"giọng nói", @"voice", @"mic"])) {
+                GMRegisterRef(@"voiceBtn", root);
+            }
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        GMScanTopHeaderControls(sub, depth + 1);
+    }
+}
+
+static void hook_AZWrappingHeader_layout(id self, SEL _cmd) {
+    orig_AZWrappingHeader_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    UIView *v = (UIView *)self;
+    /* Only capture the top-level home search header (y == 0, height <= 130, containing AZOmniboxBackgroundView) */
+    if (v.frame.origin.y <= 4.0 && v.bounds.size.height >= 70.0 && v.bounds.size.height <= 140.0) {
+        gGMGlassReentryDepth++;
+        GMScanTopHeaderControls(v, 0);
+        if (GMGetRef(@"searchField") != nil) {
+            /* Prefer outermost AZWrappingHeaderView */
+            const char *parentCn = v.superview ? class_getName([v.superview class]) : "";
+            if (strcmp(parentCn, "AZWrappingHeaderView") != 0) {
+                GMRegisterRef(@"topHeader", v);
+                UIView *homeCard = GMGetRef(@"homeCard");
+                if (homeCard != nil && homeCard.window != nil && !gGMSearchOverrideVisible) {
+                    v.hidden = YES;
+                    v.alpha = 0.0;
+                    v.userInteractionEnabled = NO;
+                }
+            }
+        }
+        gGMGlassReentryDepth--;
+    }
+}
+
+static void hook_AZChipContent_layout(id self, SEL _cmd) {
+    orig_AZChipContent_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    UIView *v = (UIView *)self;
+    const char *parentCn = v.superview ? class_getName([v.superview class]) : "";
+    if (strstr(parentCn, "AZTouchForwarderView") != NULL && v.frame.origin.y < 180.0) {
+        gGMGlassReentryDepth++;
+        GMRegisterRef(@"mapOverlay", v.superview);
+        GMRegisterRef(@"topChips", v);
+        UIView *homeCard = GMGetRef(@"homeCard");
+        if (homeCard != nil && homeCard.window != nil) {
+            v.hidden = YES;
+            v.alpha = 0.0;
+            v.userInteractionEnabled = NO;
+        }
+        gGMGlassReentryDepth--;
+    }
+}
+
+static void hook_OGLProfileDisc_layout(id self, SEL _cmd) {
+    orig_OGLProfileDisc_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    if ([self respondsToSelector:@selector(profileImageView)]) {
+        UIImageView *iv = ((id (*)(id, SEL))objc_msgSend)(self, @selector(profileImageView));
+        if ([iv isKindOfClass:[UIImageView class]] && iv.image != nil) {
+            GMSwiftHUDUpdateAvatar((const void *)iv.image);
+        }
+    }
+    gGMGlassReentryDepth--;
+}
+
+static void hook_GDSScrim_updateColors(id self, SEL _cmd) {
+    orig_GDSScrim_updateColors(self, _cmd);
+    UIView *v = (UIView *)self;
+    if (v.frame.origin.y <= 40.0 && v.bounds.size.height <= 240.0) {
+        v.hidden = YES;
+        v.alpha = 0.0;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Public Installer (Called from GMMotoInitialize)                            */
 /* -------------------------------------------------------------------------- */
 
@@ -3087,6 +3643,21 @@ void GMLiquidGlassUIInstall(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gGlassLog = os_log_create("com.gmapsmoto.twowheeler", "liquidglass");
+        gGMRefRegistry = [[NSMapTable strongToWeakObjectsMapTable] retain];
+
+        GMSwiftHUDSetCallbacks(
+            GMAction_WeatherTap,
+            GMAction_LayersTap,
+            GMAction_LocationTap,
+            GMAction_SearchTap,
+            GMAction_VoiceTap,
+            GMAction_ProfileTap,
+            GMAction_DirectionsTap,
+            GMAction_SavedTap,
+            GMAction_ExploreTap,
+            GMAction_RestaurantTap,
+            GMAction_CoffeeTap
+        );
 
         /* 1. Native Liquid Glass opt-in flags */
         Class m3cGlass = objc_getClass("M3CLiquidGlass");
@@ -3116,6 +3687,12 @@ void GMLiquidGlassUIInstall(void) {
         GMGlassReplaceInstance(zenDrag, @selector(updateContentPosition:), "v24@0:8d16",
                                (IMP)hook_ZENDraggableCardView_updateContentPos,
                                (IMP *)&orig_ZENDraggableCardView_updateContentPos);
+        GMGlassReplaceInstance(zenDrag, @selector(desiredHeaderViewHeight), "d16@0:8",
+                               (IMP)hook_ZENDraggableCardView_desiredHeaderH,
+                               (IMP *)&orig_ZENDraggableCardView_desiredHeaderH);
+        GMGlassReplaceInstance(zenDrag, @selector(gestureRecognizer:shouldReceiveTouch:), "B32@0:8@16@24",
+                               (IMP)hook_ZENDraggableCardView_shouldReceiveTouch,
+                               (IMP *)&orig_ZENDraggableCardView_shouldReceiveTouch);
 
         Class zenFull = objc_getClass("ZENFullscreenCardView");
         GMGlassReplaceInstance(zenFull, @selector(layoutSubviews), "v16@0:8",
@@ -3409,6 +3986,45 @@ void GMLiquidGlassUIInstall(void) {
         Class suggestInput = objc_getClass("AZSuggestionQueryInputViewController");
         GMGlassReplaceInstance(suggestInput, @selector(viewDidLayoutSubviews), "v16@0:8",
                                (IMP)hook_AZSuggestInput_layout, (IMP *)&orig_AZSuggestInput_layout);
+
+        /* 12. Apple Maps Home Layout, AsyncDisplayKit Feed Transparency & Scrim Removal */
+        Class tabBarCtrl = objc_getClass("AZBottomTabBarController");
+        GMGlassReplaceInstance(tabBarCtrl, @selector(tabBarHeight), "d16@0:8",
+                               (IMP)hook_AZBottomTabBarCtrl_tabBarHeight, (IMP *)&orig_AZBottomTabBarCtrl_tabBarHeight);
+
+        Class asCell = objc_getClass("_ASCollectionViewCell");
+        GMGlassReplaceInstance(asCell, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_ASCell_layout, (IMP *)&orig_ASCell_layout);
+
+        Class asyncCV = objc_getClass("AZAsyncCollectionView");
+        GMGlassReplaceInstance(asyncCV, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_AZAsyncCV_layout, (IMP *)&orig_AZAsyncCV_layout);
+
+        Class staticWeather = objc_getClass("AZStaticWeatherButton");
+        GMGlassReplaceInstance(staticWeather, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_AZStaticWeather_layout, (IMP *)&orig_AZStaticWeather_layout);
+        GMGlassReplaceInstance(staticWeather, @selector(setWeatherButtonConfig:), "v24@0:8@16",
+                               (IMP)hook_AZStaticWeather_setConfig, (IMP *)&orig_AZStaticWeather_setConfig);
+
+        Class homeHeader = objc_getClass("AZHomeScreenHeaderView");
+        GMGlassReplaceInstance(homeHeader, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_AZHomeHeader_layout, (IMP *)&orig_AZHomeHeader_layout);
+
+        Class wrapHeader = objc_getClass("AZWrappingHeaderView");
+        GMGlassReplaceInstance(wrapHeader, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_AZWrappingHeader_layout, (IMP *)&orig_AZWrappingHeader_layout);
+
+        Class chipContent = objc_getClass("AZChipCollectionContentView");
+        GMGlassReplaceInstance(chipContent, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_AZChipContent_layout, (IMP *)&orig_AZChipContent_layout);
+
+        Class oglDisc = objc_getClass("OGLAccountParticleDiscView");
+        GMGlassReplaceInstance(oglDisc, @selector(layoutSubviews), "v16@0:8",
+                               (IMP)hook_OGLProfileDisc_layout, (IMP *)&orig_OGLProfileDisc_layout);
+
+        Class gdsScrim = objc_getClass("GDSAdaptableGradientScrimView");
+        GMGlassReplaceInstance(gdsScrim, @selector(updateColors), "v16@0:8",
+                               (IMP)hook_GDSScrim_updateColors, (IMP *)&orig_GDSScrim_updateColors);
 
         os_log_info(gGlassLog, "GMLiquidGlassUI installed %d Apple HIG Liquid Glass hooks (nativeUIGlass=%d)",
                     atomic_load(&gGlassInstalledHooks), GMHasNativeUIGlassEffect());
