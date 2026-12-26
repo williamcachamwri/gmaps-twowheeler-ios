@@ -1,6 +1,8 @@
 #include "../src/GMMotoPolicy.h"
+#include "../src/GMLiquidGlassMath.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -133,6 +135,45 @@ static void test_sideload_persistence_policy(void) {
     printf("PASS: test_sideload_persistence_policy\n");
 }
 
+static void test_liquid_glass_math(void) {
+    /* Detached peek/half sheet: pure floating glass */
+    GMSheetGlassMetrics half = gm_glass_compute_sheet_metrics(480.0, 844.0, 47.0);
+    assert(fabs(half.expand_progress - 0.0) < 0.001);
+    assert(fabs(half.horizontal_inset - 8.0) < 0.001);
+    assert(fabs(half.corner_radius - 36.0) < 0.001);
+    assert(fabs(half.fullness_alpha - 0.0) < 0.001);
+
+    /* Mid-drag morph: smooth intermediate inset, radius, and gentle backing */
+    GMSheetGlassMetrics mid = gm_glass_compute_sheet_metrics(140.0, 844.0, 47.0);
+    assert(mid.expand_progress > 0.3 && mid.expand_progress < 0.8);
+    assert(mid.horizontal_inset > 1.0 && mid.horizontal_inset < 7.0);
+    assert(mid.corner_radius > 28.0 && mid.corner_radius < 36.0);
+
+    /* Fullscreen expanded sheet: 0pt inset, 28pt corners, readable backing */
+    GMSheetGlassMetrics full = gm_glass_compute_sheet_metrics(60.0, 844.0, 47.0);
+    assert(fabs(full.expand_progress - 1.0) < 0.001);
+    assert(fabs(full.horizontal_inset - 0.0) < 0.001);
+    assert(fabs(full.corner_radius - 28.0) < 0.001);
+    assert(fabs(full.fullness_alpha - 0.88) < 0.001);
+
+    /* Color classification: neutral surfaces vs chromatic CTAs */
+    assert(gm_glass_is_opaque_neutral_surface(1.0, 1.0, 1.0, 1.0));          /* white */
+    assert(gm_glass_is_opaque_neutral_surface(0.12, 0.12, 0.13, 1.0));       /* dark gray */
+    assert(!gm_glass_is_opaque_neutral_surface(1.0, 1.0, 1.0, 0.2));         /* translucent */
+    assert(!gm_glass_is_opaque_neutral_surface(0.04, 0.52, 1.0, 1.0));       /* systemBlue */
+    assert(gm_glass_is_chromatic_cta_color(0.0, 0.47, 0.42, 1.0));           /* Google Maps teal FAB */
+    assert(gm_glass_is_chromatic_cta_color(0.10, 0.45, 0.91, 1.0));          /* Google blue CTA */
+    assert(!gm_glass_is_chromatic_cta_color(1.0, 1.0, 1.0, 1.0));            /* white neutral */
+    assert(!gm_glass_is_chromatic_cta_color(0.95, 0.25, 0.22, 1.0));         /* red alert/pin */
+
+    /* Spring duration clamping */
+    assert(fabs(gm_glass_spring_duration(0.20) - 0.38) < 0.001);
+    assert(fabs(gm_glass_spring_duration(0.45) - 0.45) < 0.001);
+    assert(fabs(gm_glass_spring_duration(0.90) - 0.52) < 0.001);
+    assert(fabs(gm_glass_spring_duration(0.0) - 0.0) < 0.001);
+    printf("PASS: test_liquid_glass_math\n");
+}
+
 int main(void) {
     test_country_normalization();
     test_mcc_mnc_normalization();
@@ -140,6 +181,7 @@ int main(void) {
     test_two_wheeler_keypaths();
     test_constants();
     test_sideload_persistence_policy();
-    printf("ALL 6 TEST SUITES PASSED\n");
+    test_liquid_glass_math();
+    printf("ALL 7 TEST SUITES PASSED\n");
     return 0;
 }
