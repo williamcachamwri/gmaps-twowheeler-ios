@@ -1,0 +1,14 @@
+# Build outputs & binaries
+build/
+dist/
+*.dylib
+*.ipa
+*.o
+*.dSYM/
+
+# macOS & editor noise
+.DS_Store
+*.swp
+*~
+__pycache__/
+*.pyc
