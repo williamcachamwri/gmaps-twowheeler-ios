@@ -19,6 +19,7 @@
 #import <string.h>
 
 #import "GMMotoPolicy.h"
+#import "GMLiquidGlassUI.h"
 
 static os_log_t gMotoLog = NULL;
 static const void *const kGMMotoForcedTrueFlagKey = &kGMMotoForcedTrueFlagKey;
@@ -1935,7 +1936,9 @@ static void GMMotoInitialize(void) {
                                 (IMP)hook_GNPEncryptionConfig_keychainAccessGroup,
                                 (IMP *)&orig_GNPEncryptionConfig_keychainAccessGroup);
 
-        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d hooks (VN two-wheeler + sideload persistence)",
+        GMLiquidGlassUIInstall();
+
+        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d core hooks + Apple HIG Liquid Glass UI",
                     atomic_load(&gMotoInstalledHooks));
     }
 }
