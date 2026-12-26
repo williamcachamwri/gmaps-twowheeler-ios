@@ -1,10 +1,17 @@
 # Build outputs & binaries
 build/
 dist/
+.cache/
+DerivedData/
 *.dylib
 *.ipa
 *.o
 *.dSYM/
+
+# Local Xcode signing & IPA paths (never commit personal Team IDs or paths)
+xcode/Local.xcconfig
+xcode/GMapsMoto.xcodeproj/xcuserdata/
+xcode/GMapsMoto.xcodeproj/project.xcworkspace/xcuserdata/
 
 # macOS & editor noise
 .DS_Store

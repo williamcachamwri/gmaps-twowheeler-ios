@@ -48,7 +48,14 @@ Every Google Maps hook validates the exact Objective-C method type encoding at l
 │   └── GMMotoPolicyTests.c  # Host unit tests (7 suites: policy + Liquid Glass math)
 ├── scripts/
 │   ├── build.sh             # Runs unit tests and compiles signed arm64 GMapsMoto.dylib
-│   └── package.py           # Injects LC_LOAD_DYLIB & opts Info.plist into Liquid Glass
+│   ├── package.py           # Injects LC_LOAD_DYLIB & opts Info.plist into Liquid Glass
+│   ├── xcode_inject.sh      # Xcode build phase: caches base maps.app & injects GMapsMoto.dylib
+│   └── deploy_device.sh     # One-command Xcode build + direct install to paired iPhone
+├── xcode/
+│   ├── GMapsMoto.xcodeproj  # Open in Xcode and press Run (Cmd+R) to build & install on iPhone
+│   ├── Base.xcconfig        # Shared Xcode build settings (includes Local.xcconfig if present)
+│   ├── Local.xcconfig.example # Template for local Team ID, Bundle ID, and decrypted IPA path
+│   └── StubMain.m           # Minimal entry point replaced at build time by patched maps.app
 ├── LICENSE
 └── README.md
 ```
@@ -56,6 +63,23 @@ Every Google Maps hook validates the exact Objective-C method type encoding at l
 ## Build & Inject
 
 Requires macOS with Xcode Command Line Tools (`iphoneos` SDK) and a user-supplied decrypted Google Maps IPA (`MinimumOSVersion >= 16.0`).
+
+### Option 1: Direct Build & Install via Xcode (No IPA Transfer to iPhone)
+
+Recommended for fast iteration — extracts the decrypted IPA once into `.cache/`, incrementally rebuilds `GMapsMoto.dylib` in ~1s, signs with your Xcode Team, and installs directly over USB or Wi-Fi without storing 170+ MB IPAs on the phone:
+
+```bash
+# 1. Copy the local config template and set your Team ID, Bundle ID, and IPA path
+cp xcode/Local.xcconfig.example xcode/Local.xcconfig
+
+# 2a. Open in Xcode, select your iPhone, and press Run (Cmd+R)
+open xcode/GMapsMoto.xcodeproj
+
+# 2b. Or build & install from the terminal in one command
+./scripts/deploy_device.sh --launch
+```
+
+### Option 2: Build Standalone `.dylib` & Patched `.ipa`
 
 ```bash
 # 1. Run unit tests and compile dist/GMapsMoto.dylib

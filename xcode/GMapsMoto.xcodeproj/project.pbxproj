@@ -1,0 +1,215 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* StubMain.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* StubMain.m */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000010000000000000001 /* StubMain.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StubMain.m; sourceTree = "<group>"; };
+		A20000020000000000000001 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		A20000030000000000000001 /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig.example; sourceTree = "<group>"; };
+		A20000040000000000000001 /* maps.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = maps.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000050000000000000001 /* GMLiquidGlassUI.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = GMLiquidGlassUI.m; path = ../src/GMLiquidGlassUI.m; sourceTree = "<group>"; };
+		A20000060000000000000001 /* GMLiquidGlassMath.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GMLiquidGlassMath.c; path = ../src/GMLiquidGlassMath.c; sourceTree = "<group>"; };
+		A20000070000000000000001 /* GMMotoHooks.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = GMMotoHooks.m; path = ../src/GMMotoHooks.m; sourceTree = "<group>"; };
+		A20000080000000000000001 /* GMMotoPolicy.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GMMotoPolicy.c; path = ../src/GMMotoPolicy.c; sourceTree = "<group>"; };
+		A20000090000000000000001 /* xcode_inject.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; name = xcode_inject.sh; path = ../scripts/xcode_inject.sh; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A30000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000020000000000000001 /* Xcode */,
+				A40000030000000000000001 /* Dylib Sources */,
+				A40000040000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000020000000000000001 /* Xcode */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000001 /* StubMain.m */,
+				A20000020000000000000001 /* Base.xcconfig */,
+				A20000030000000000000001 /* Local.xcconfig.example */,
+				A20000090000000000000001 /* xcode_inject.sh */,
+			);
+			name = Xcode;
+			sourceTree = "<group>";
+		};
+		A40000030000000000000001 /* Dylib Sources */ = {
+			isa = PBXGroup;
+			children = (
+				A20000050000000000000001 /* GMLiquidGlassUI.m */,
+				A20000060000000000000001 /* GMLiquidGlassMath.c */,
+				A20000070000000000000001 /* GMMotoHooks.m */,
+				A20000080000000000000001 /* GMMotoPolicy.c */,
+			);
+			name = "Dylib Sources";
+			sourceTree = "<group>";
+		};
+		A40000040000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000040000000000000001 /* maps.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000010000000000000001 /* GMapsMoto */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A60000020000000000000001 /* Build configuration list for PBXNativeTarget "GMapsMoto" */;
+			buildPhases = (
+				A70000010000000000000001 /* Sources */,
+				A30000010000000000000001 /* Frameworks */,
+				A80000010000000000000001 /* Inject Google Maps & GMapsMoto.dylib */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GMapsMoto;
+			productName = maps;
+			productReference = A20000040000000000000001 /* maps.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A90000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A50000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = A60000010000000000000001 /* Build configuration list for PBXProject "GMapsMoto" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A40000010000000000000001;
+			productRefGroup = A40000040000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000010000000000000001 /* GMapsMoto */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A80000010000000000000001 /* Inject Google Maps & GMapsMoto.dylib */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Inject Google Maps & GMapsMoto.dylib";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"${PROJECT_DIR}/../scripts/xcode_inject.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A70000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* StubMain.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA0000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000020000000000000001 /* Base.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		AA0000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000020000000000000001 /* Base.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		AA0000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000020000000000000001 /* Base.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		AA0000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A20000020000000000000001 /* Base.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A60000010000000000000001 /* Build configuration list for PBXProject "GMapsMoto" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000010000000000000001 /* Debug */,
+				AA0000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A60000020000000000000001 /* Build configuration list for PBXNativeTarget "GMapsMoto" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000030000000000000001 /* Debug */,
+				AA0000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+	};
+	rootObject = A90000010000000000000001 /* Project object */;
+}
