@@ -27,6 +27,7 @@ xcrun --sdk iphoneos clang \
     -install_name "@rpath/GMapsMoto.dylib" \
     -framework Foundation \
     -framework CoreGraphics \
+    -framework Security \
     -lobjc \
     "$ROOT_DIR/src/GMMotoPolicy.c" \
     "$ROOT_DIR/src/GMMotoHooks.m" \
