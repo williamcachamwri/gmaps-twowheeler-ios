@@ -1,0 +1,61 @@
+# gmaps-twowheeler-ios (`GMapsMoto.dylib`)
+
+Standalone Objective-C arm64 dylib patch for **Google Maps iOS (`26.38.1`)** that restores **Vietnam Two-Wheeler (Motorcycle)** routing on carrier-locked iPhones (iPhone Lock using SIM interposers / ICCID / TMSI / QPE).
+
+Zero third-party hook framework dependencies (no CydiaSubstrate / ElleKit required) — works on both jailed sideloaded installs (TrollStore, ESign, LiveContainer, Sideloadly, AltStore) and jailbroken devices.
+
+## Why Two-Wheeler Routing Breaks on Carrier-Locked iPhones
+
+On carrier-locked iPhones in Vietnam, SIM interposers report a foreign carrier's IMSI/MCC/MNC (for example US `310` / `us` or Japan `440` / `jp`), or iOS 16.4+ redacts `CTCarrier` to `--` / `65535`. Google Maps feeds this carrier metadata into DASH `GMMClientPropertiesRequestProto` and gRPC `GMMClientInformation` (`X-Gmm-Client-bin`), causing the server to assign a non-two-wheeler `legalCountry`, persist it under `kGMSMapsUserClientLegalCountry`, and cache `showTwoWheelerMode = NO` / `twoWheelerFeatures = NO` in `GMSClientParameters`.
+
+## Patch Architecture (4 Layers, 69 Verified Hooks)
+
+Every Google Maps hook validates the exact Objective-C method type encoding at load time before swizzling, and the hook unit is compiled with `-fno-objc-arc` to preserve exact ownership semantics across `init...` and `copy` methods.
+
+1. **Carrier & SIM Layer**
+   - Hooks `CTCarrier`, `GMSCellularInfo`, and `ULRCarrier`.
+   - Normalizes foreign or redacted carrier metadata (`US`, `JP`, `--`, `65535`) to Vietnam (`vn`, MCC `452`, MNC `04`), while preserving existing valid Vietnam MNCs when MCC is already `452`.
+2. **Legal Country & Client Properties Layer**
+   - Hooks `GMSDASHClientState`, `GMSDASHConnection`, `GMSHybridFetcher`, `GMSGMMClientHTTPHeaderAttachment`, `GMSLocalizationProvider`, `GMSHybridGRPCService`, and `SMCTileFetcher`.
+   - Cleans stale foreign `kGMSMapsUserClientLegalCountry` in `NSUserDefaults` on load and keeps DASH `GMMClientPropertiesRequestProto`, server responses (`newLegalCountry`), and gRPC `GMMClientInformation` aligned to `VN`.
+3. **ClientParameters & Experiment Flags Layer**
+   - Hooks `GMSClientParameters`, `AZAppClientParameters`, `GMSClientParametersUpdater`, `GMSClientParametersFlagDataSource`, `AZTwoWheelerParameters`, `GMSEnableFeatureParameters`, `AZTwoWheelerFlags`, `AZBoolExperimentFlag`, `AZDirectionsUtils`, and `AZDRouteOptionsSectionManager`.
+   - Forces `showTwoWheelerMode`, `stickyEnableTwoWheelerMode`, `enableTwoWheelerEnroute`, `enableTwoWheelerCommute`, `enableModePromos`, and `twoWheelerFeatures` on both fresh and disk-cached parameter groups, and triggers a one-shot `refetchClientParameters` if stale foreign `legalCountry` was detected.
+4. **Directions UI & Outgoing Request Layer**
+   - Hooks `AZTravelModeControl`, `AZDirectionsHeaderView`, and `AZMultiWaypointHeaderView` so `twoWheelerEnabled` remains `YES`.
+   - Hooks `GMSDSearchOptions`, `DirectionsService`, `AZDirectionsService`, `AZHybridDirectionsService`, `GMSMobileMapsDirectionsService`, `GMMMobileMapsDirectionsService`, and `GMSRPCClient` so outgoing directions requests always set `GMTTDTravelModeOptions.enableTwoWheeler = YES`.
+
+## Repository Layout
+
+```text
+.
+├── src/
+│   ├── GMMotoPolicy.h      # Pure C carrier/country/keypath policy declarations
+│   ├── GMMotoPolicy.c      # Pure C policy implementation
+│   └── GMMotoHooks.m       # 4-layer Objective-C runtime hooks (arm64, -fno-objc-arc)
+├── tests/
+│   └── GMMotoPolicyTests.c # Host unit tests for carrier/country/keypath rules
+├── scripts/
+│   ├── build.sh            # Runs unit tests and compiles signed arm64 GMapsMoto.dylib
+│   └── package.py          # Injects LC_LOAD_DYLIB into a decrypted Google Maps IPA
+├── LICENSE
+└── README.md
+```
+
+## Build & Inject
+
+Requires macOS with Xcode Command Line Tools (`iphoneos` SDK) and a user-supplied decrypted Google Maps IPA (`MinimumOSVersion >= 16.0`).
+
+```bash
+# 1. Run unit tests and compile dist/GMapsMoto.dylib
+./scripts/build.sh
+
+# 2. Inject into your decrypted Google Maps IPA
+python3 ./scripts/package.py --ipa /path/to/GoogleMaps-decrypted.ipa
+```
+
+Sign and install the generated IPA (`dist/GoogleMaps-TwoWheeler-VN.ipa`) with your preferred sideloading tool. For best results when migrating from an existing install, remove the previous Google Maps app first so stale tile/parameter caches are cleared, and disable foreign VPNs when routing in Vietnam.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
