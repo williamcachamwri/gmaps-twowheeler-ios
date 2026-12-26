@@ -8,6 +8,7 @@ bundle, and writes a CRC-verified IPA.
 import argparse
 import hashlib
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -96,6 +97,18 @@ def run(cmd: list[str]) -> str:
     return res.stdout + res.stderr
 
 
+def enable_ios26_liquid_glass_plist(info_plist_path: str) -> None:
+    with open(info_plist_path, "rb") as f:
+        plist = plistlib.load(f)
+    if plist.get("UIDesignRequiresCompatibility") is not False:
+        plist["UIDesignRequiresCompatibility"] = False
+        with open(info_plist_path, "wb") as f:
+            plistlib.dump(plist, f, fmt=plistlib.FMT_BINARY)
+        print("  [ok] Set UIDesignRequiresCompatibility = false in Info.plist (enables native iOS 26/27 Liquid Glass)")
+    else:
+        print("  [skip] UIDesignRequiresCompatibility already false")
+
+
 def main() -> int:
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(
@@ -111,6 +124,11 @@ def main() -> int:
         "--output",
         default=os.path.join(root_dir, "dist", "GoogleMaps-TwoWheeler-VN.ipa"),
         help="Output path for the patched .ipa",
+    )
+    parser.add_argument(
+        "--keep-legacy-ui",
+        action="store_true",
+        help="Do not disable UIDesignRequiresCompatibility in Info.plist",
     )
     args = parser.parse_args()
 
@@ -135,6 +153,10 @@ def main() -> int:
         print("==> Injecting LC_LOAD_DYLIB into Payload/maps.app/maps")
         inject_lc_load_dylib(bin_path, "@rpath/GMapsMoto.dylib")
         os.chmod(bin_path, 0o755)
+
+        if not args.keep_legacy_ui:
+            print("==> Opting Payload/maps.app/Info.plist into native iOS 26/27 Liquid Glass")
+            enable_ios26_liquid_glass_plist(os.path.join(app_dir, "Info.plist"))
 
         print("==> Re-signing GMapsMoto.dylib and Payload/maps.app (ad-hoc)")
         run(["codesign", "--force", "--sign", "-", dst_dylib])

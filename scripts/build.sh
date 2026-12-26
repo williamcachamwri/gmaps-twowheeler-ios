@@ -10,7 +10,9 @@ mkdir -p "$OUT_DIR" "$WORK_DIR"
 echo "==> Running host unit tests (-Wall -Wextra -Werror)"
 xcrun clang -std=c11 -Wall -Wextra -Werror -O2 \
     "$ROOT_DIR/src/GMMotoPolicy.c" \
+    "$ROOT_DIR/src/GMLiquidGlassMath.c" \
     "$ROOT_DIR/tests/GMMotoPolicyTests.c" \
+    -lm \
     -o "$WORK_DIR/GMMotoPolicyTests"
 "$WORK_DIR/GMMotoPolicyTests"
 
@@ -26,10 +28,14 @@ xcrun --sdk iphoneos clang \
     -Wall -Wextra -Werror -Os \
     -install_name "@rpath/GMapsMoto.dylib" \
     -framework Foundation \
+    -framework UIKit \
     -framework CoreGraphics \
+    -framework QuartzCore \
     -framework Security \
     -lobjc \
     "$ROOT_DIR/src/GMMotoPolicy.c" \
+    "$ROOT_DIR/src/GMLiquidGlassMath.c" \
+    "$ROOT_DIR/src/GMLiquidGlassUI.m" \
     "$ROOT_DIR/src/GMMotoHooks.m" \
     -o "$DYLIB_OUT"
 
