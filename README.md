@@ -8,7 +8,7 @@ Zero third-party hook framework dependencies (no CydiaSubstrate / ElleKit requir
 
 On carrier-locked iPhones in Vietnam, SIM interposers report a foreign carrier's IMSI/MCC/MNC (for example US `310` / `us` or Japan `440` / `jp`), or iOS 16.4+ redacts `CTCarrier` to `--` / `65535`. Google Maps feeds this carrier metadata into DASH `GMMClientPropertiesRequestProto` and gRPC `GMMClientInformation` (`X-Gmm-Client-bin`), causing the server to assign a non-two-wheeler `legalCountry`, persist it under `kGMSMapsUserClientLegalCountry`, and cache `showTwoWheelerMode = NO` / `twoWheelerFeatures = NO` in `GMSClientParameters`.
 
-## Patch Architecture (6 Layers, 204 Verified Hooks)
+## Patch Architecture (6 Layers, 197 Verified Hooks)
 
 Every Google Maps hook validates the exact Objective-C method type encoding at load time before swizzling, and the hook units are compiled with `-fno-objc-arc` to preserve exact ownership semantics across `init...` and `copy` methods.
 
