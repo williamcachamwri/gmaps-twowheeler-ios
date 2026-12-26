@@ -19,7 +19,6 @@
 #import <string.h>
 
 #import "GMMotoPolicy.h"
-#import "GMLiquidGlassUI.h"
 
 static os_log_t gMotoLog = NULL;
 static const void *const kGMMotoForcedTrueFlagKey = &kGMMotoForcedTrueFlagKey;
@@ -1280,76 +1279,6 @@ static NSString *(*orig_SSOKeychainHelper_accessGroup)(id, SEL) = NULL;
 static NSString *(*orig_SSOKeychainHelper_sharedAccessGroup)(id, SEL) = NULL;
 static BOOL (*orig_SSOConfiguration_usePrivate)(id, SEL) = NULL;
 static void (*orig_SSOConfiguration_setUsePrivate)(id, SEL, BOOL) = NULL;
-static NSString *(*orig_SSOConfiguration_appIdentifier)(id, SEL) = NULL;
-static void (*orig_SSOConfiguration_setAppIdentifier)(id, SEL, NSString *) = NULL;
-static NSString *(*orig_SSOConfiguration_appScheme)(id, SEL) = NULL;
-static void (*orig_SSOSafariSignIn_signIn)(id, SEL, NSURL *, id, id) = NULL;
-static void (*orig_NSMutableURLRequest_setValue)(id, SEL, NSString *, NSString *) = NULL;
-
-static NSString *GMCanonicalGoogleMapsBundleID(void) {
-    return @"com.google.Maps";
-}
-
-static NSString *GMActualMainBundleID(void) {
-    static NSString *sRealID = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
-        sRealID = bid ? [bid copy] : @"";
-    });
-    return sRealID;
-}
-
-static NSString *hook_SSOConfiguration_appIdentifier(id self, SEL _cmd) {
-    (void)self; (void)_cmd; (void)orig_SSOConfiguration_appIdentifier;
-    return GMCanonicalGoogleMapsBundleID();
-}
-
-static void hook_SSOConfiguration_setAppIdentifier(id self, SEL _cmd, NSString *appID) {
-    (void)appID;
-    orig_SSOConfiguration_setAppIdentifier(self, _cmd, GMCanonicalGoogleMapsBundleID());
-}
-
-static NSString *hook_SSOConfiguration_appScheme(id self, SEL _cmd) {
-    NSString *scheme = orig_SSOConfiguration_appScheme(self, _cmd);
-    NSString *realID = GMActualMainBundleID();
-    if (scheme == nil ||
-        (realID.length > 0 && ![realID isEqualToString:GMCanonicalGoogleMapsBundleID()] &&
-         [scheme isEqualToString:realID])) {
-        return GMCanonicalGoogleMapsBundleID();
-    }
-    return scheme;
-}
-
-static void hook_SSOSafariSignIn_signIn(id self, SEL _cmd, NSURL *url, id anchor, id completion) {
-    NSURL *patchedURL = url;
-    NSString *realID = GMActualMainBundleID();
-    if (url != nil && realID.length > 0 && ![realID isEqualToString:GMCanonicalGoogleMapsBundleID()]) {
-        NSString *abs = [url absoluteString];
-        if (abs != nil && [abs rangeOfString:realID].location != NSNotFound) {
-            NSString *fixed = [abs stringByReplacingOccurrencesOfString:realID
-                                                             withString:GMCanonicalGoogleMapsBundleID()];
-            NSURL *candidate = [NSURL URLWithString:fixed];
-            if (candidate != nil) {
-                patchedURL = candidate;
-            }
-        }
-    }
-    orig_SSOSafariSignIn_signIn(self, _cmd, patchedURL, anchor, completion);
-}
-
-static void hook_NSMutableURLRequest_setValue(id self, SEL _cmd, NSString *value, NSString *field) {
-    if (field != nil && value != nil &&
-        [field caseInsensitiveCompare:@"X-Ios-Bundle-Identifier"] == NSOrderedSame) {
-        NSString *realID = GMActualMainBundleID();
-        if (realID.length > 0 && ![realID isEqualToString:GMCanonicalGoogleMapsBundleID()] &&
-            [value isEqualToString:realID]) {
-            orig_NSMutableURLRequest_setValue(self, _cmd, GMCanonicalGoogleMapsBundleID(), field);
-            return;
-        }
-    }
-    orig_NSMutableURLRequest_setValue(self, _cmd, value, field);
-}
 
 static BOOL hook_SSOKeychainHelper_usePrivate(id self, SEL _cmd) {
     (void)self;
@@ -1915,21 +1844,6 @@ static void GMMotoInitialize(void) {
                                 (IMP)hook_SSOConfiguration_usePrivate, (IMP *)&orig_SSOConfiguration_usePrivate);
         GMReplaceInstanceMethod(ssoConfig, @selector(setUsePrivateKeychain:), "v20@0:8B16",
                                 (IMP)hook_SSOConfiguration_setUsePrivate, (IMP *)&orig_SSOConfiguration_setUsePrivate);
-        GMReplaceInstanceMethod(ssoConfig, @selector(applicationIdentifier), "@16@0:8",
-                                (IMP)hook_SSOConfiguration_appIdentifier, (IMP *)&orig_SSOConfiguration_appIdentifier);
-        GMReplaceInstanceMethod(ssoConfig, @selector(setApplicationIdentifier:), "v24@0:8@16",
-                                (IMP)hook_SSOConfiguration_setAppIdentifier, (IMP *)&orig_SSOConfiguration_setAppIdentifier);
-        GMReplaceInstanceMethod(ssoConfig, @selector(applicationScheme), "@16@0:8",
-                                (IMP)hook_SSOConfiguration_appScheme, (IMP *)&orig_SSOConfiguration_appScheme);
-
-        Class ssoSafari = objc_getClass("SSOSafariSignIn");
-        GMReplaceInstanceMethod(ssoSafari, @selector(signInWithURL:presentationAnchor:completionHandler:),
-                                "v40@0:8@16@24@?32",
-                                (IMP)hook_SSOSafariSignIn_signIn, (IMP *)&orig_SSOSafariSignIn_signIn);
-
-        Class mutReq = objc_getClass("NSMutableURLRequest");
-        GMReplaceInstanceMethod(mutReq, @selector(setValue:forHTTPHeaderField:), "v32@0:8@16@24",
-                                (IMP)hook_NSMutableURLRequest_setValue, (IMP *)&orig_NSMutableURLRequest_setValue);
 
         Class ssoCore = objc_getClass("SSOKeychainCore");
         GMReplaceClassMethod(ssoCore, @selector(secItemAdd:result:), "i32@0:8@16^@24",
@@ -2021,9 +1935,7 @@ static void GMMotoInitialize(void) {
                                 (IMP)hook_GNPEncryptionConfig_keychainAccessGroup,
                                 (IMP *)&orig_GNPEncryptionConfig_keychainAccessGroup);
 
-        GMLiquidGlassUIInstall();
-
-        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d core hooks + Apple HIG Liquid Glass UI",
+        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d hooks (VN two-wheeler + sideload persistence)",
                     atomic_load(&gMotoInstalledHooks));
     }
 }

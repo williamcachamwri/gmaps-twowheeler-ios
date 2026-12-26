@@ -4,7 +4,7 @@ set -euo pipefail
 # Xcode Run Script Build Phase:
 #   1. Incrementally compiles GMapsMoto.dylib (< 1s)
 #   2. Extracts the decrypted Google Maps IPA ONCE into .cache/maps_base.app
-#      (strips PlugIns/Watch, injects LC_LOAD_DYLIB, sets UIDesignRequiresCompatibility=false)
+#      (strips PlugIns/Watch and injects LC_LOAD_DYLIB)
 #   3. Rsyncs the cached bundle into Xcode's ${TARGET_BUILD_DIR}/${WRAPPER_NAME}
 #   4. Copies GMapsMoto.dylib, patches CFBundleIdentifier, and signs nested frameworks/dylib
 #      so Xcode's final CodeSign step signs the app bundle and installs directly to iPhone.
@@ -69,7 +69,7 @@ if [[ ! -d "${CACHE_APP}" || "${CUR_STAMP}" != "${PREV_STAMP}" ]]; then
     # Strip extensions & watch app so a single App ID / Personal Team profile signs cleanly
     rm -rf "${EXTRACTED_APP}/PlugIns" "${EXTRACTED_APP}/Watch" "${EXTRACTED_APP}/_CodeSignature" "${EXTRACTED_APP}/SC_Info"
 
-    # Inject LC_LOAD_DYLIB @rpath/GMapsMoto.dylib & opt Info.plist into native iOS 26/27 Liquid Glass
+    # Inject LC_LOAD_DYLIB @rpath/GMapsMoto.dylib
     python3 - "${REPO_ROOT}/scripts" "${EXTRACTED_APP}" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[1])
@@ -78,7 +78,6 @@ app_dir = sys.argv[2]
 bin_path = os.path.join(app_dir, "maps")
 package.inject_lc_load_dylib(bin_path, "@rpath/GMapsMoto.dylib")
 os.chmod(bin_path, 0o755)
-package.enable_ios26_liquid_glass_plist(os.path.join(app_dir, "Info.plist"))
 PY
 
     rm -rf "${CACHE_APP}"
@@ -112,11 +111,10 @@ with open(plist_path, "rb") as f:
     pl = plistlib.load(f)
 pl["CFBundleIdentifier"] = bundle_id
 pl["CFBundleExecutable"] = "maps"
-pl["UIDesignRequiresCompatibility"] = False
 pl.pop("UISupportedDevices", None)
 with open(plist_path, "wb") as f:
     plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
-print(f"  [ok] Info.plist CFBundleIdentifier={bundle_id}, UIDesignRequiresCompatibility=False")
+print(f"  [ok] Info.plist CFBundleIdentifier={bundle_id}")
 PY
 
 # 6. Sign all nested frameworks and dylibs with Xcode's selected signing identity
