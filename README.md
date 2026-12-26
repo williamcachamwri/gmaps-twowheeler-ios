@@ -8,7 +8,7 @@ Zero third-party hook framework dependencies (no CydiaSubstrate / ElleKit requir
 
 On carrier-locked iPhones in Vietnam, SIM interposers report a foreign carrier's IMSI/MCC/MNC (for example US `310` / `us` or Japan `440` / `jp`), or iOS 16.4+ redacts `CTCarrier` to `--` / `65535`. Google Maps feeds this carrier metadata into DASH `GMMClientPropertiesRequestProto` and gRPC `GMMClientInformation` (`X-Gmm-Client-bin`), causing the server to assign a non-two-wheeler `legalCountry`, persist it under `kGMSMapsUserClientLegalCountry`, and cache `showTwoWheelerMode = NO` / `twoWheelerFeatures = NO` in `GMSClientParameters`.
 
-## Patch Architecture (4 Layers, 69 Verified Hooks)
+## Patch Architecture (5 Layers, 108 Verified Hooks)
 
 Every Google Maps hook validates the exact Objective-C method type encoding at load time before swizzling, and the hook unit is compiled with `-fno-objc-arc` to preserve exact ownership semantics across `init...` and `copy` methods.
 
@@ -24,6 +24,10 @@ Every Google Maps hook validates the exact Objective-C method type encoding at l
 4. **Directions UI & Outgoing Request Layer**
    - Hooks `AZTravelModeControl`, `AZDirectionsHeaderView`, and `AZMultiWaypointHeaderView` so `twoWheelerEnabled` remains `YES`.
    - Hooks `GMSDSearchOptions`, `DirectionsService`, `AZDirectionsService`, `AZHybridDirectionsService`, `GMSMobileMapsDirectionsService`, `GMMMobileMapsDirectionsService`, and `GMSRPCClient` so outgoing directions requests always set `GMTTDTravelModeOptions.enableTwoWheeler = YES`.
+5. **Sideload Persistence Layer (Sign-In & Search History Retention)**
+   - Prevents automatic sign-out and wiped search history on sideloaded installs signed without Google's shared `com.google.common.SSO` / `com.google.common.ULR` / `com.google.common.folsom` Keychain access groups or `group.com.google.Maps` / `group.com.google.common` App Group entitlements.
+   - Dynamically probes the running app's own granted Keychain access group, enables `SSOConfiguration` / `SSOKeychainHelper` `usePrivateKeychain`, sanitizes shared Keychain queries in `SSOKeychainCore`, `SSOFolsomKeychainUtils`, `SSOFolsomKeychainServiceImpl`, `ULRKeychain`, `GULKeychainUtils`, `GULKeychainStorage`, `GMSNavigationInfoFitbitStorage`, `YTMXSDKKeychain`, `GNPTINKUtils`, `CHM*`, and `GNPEncryptionConfiguration` (with `-34018` fallback and isolated `.restricted` SSO tagging).
+   - Redirects unentitled `NSFileManager` / `PCCFileManagerProxyImpl` App Group containers to `<AppSandbox>/Library/Application Support/GMMotoAppGroups/<groupID>/` and unentitled `NSUserDefaults -initWithSuiteName:` App Group suites to the app's own persistent preferences domain.
 
 ## Repository Layout
 
