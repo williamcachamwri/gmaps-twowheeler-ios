@@ -11,6 +11,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Security/Security.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -1140,6 +1141,427 @@ static void hook_GMSRPCClient_call(id self, SEL _cmd, const void *desc, id req, 
 }
 
 /* -------------------------------------------------------------------------- */
+/* Layer 5: Sideload Persistence (Own-Sandbox Keychain & App Group Fallback)  */
+/* -------------------------------------------------------------------------- */
+
+static NSString *GMResolveOwnKeychainAccessGroup(void) {
+    static NSString *sOwnAccessGroup = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *probeKey = @"com.gmapsmoto.probe.accessgroup";
+        NSDictionary *deleteQuery = @{
+            (id)kSecClass : (id)kSecClassGenericPassword,
+            (id)kSecAttrAccount : probeKey,
+            (id)kSecAttrService : probeKey,
+        };
+        SecItemDelete((CFDictionaryRef)deleteQuery);
+
+        const char oneByte = '1';
+        NSDictionary *addQuery = @{
+            (id)kSecClass : (id)kSecClassGenericPassword,
+            (id)kSecAttrAccount : probeKey,
+            (id)kSecAttrService : probeKey,
+            (id)kSecAttrAccessible : (id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            (id)kSecValueData : [NSData dataWithBytes:&oneByte length:1],
+            (id)kSecReturnAttributes : @YES,
+        };
+        CFTypeRef cfResult = NULL;
+        OSStatus status = SecItemAdd((CFDictionaryRef)addQuery, &cfResult);
+        if (status == errSecSuccess && cfResult != NULL) {
+            if (CFGetTypeID(cfResult) == CFDictionaryGetTypeID()) {
+                NSDictionary *attrs = (NSDictionary *)cfResult;
+                id ag = attrs[(id)kSecAttrAccessGroup];
+                if ([ag isKindOfClass:[NSString class]] && [(NSString *)ag length] > 0) {
+                    sOwnAccessGroup = [(NSString *)ag copy];
+                }
+            }
+            CFRelease(cfResult);
+        }
+        SecItemDelete((CFDictionaryRef)deleteQuery);
+    });
+    return sOwnAccessGroup;
+}
+
+static NSString *GMPreferredAccessGroup(NSString *orig) {
+    NSString *own = GMResolveOwnKeychainAccessGroup();
+    return own != nil ? own : orig;
+}
+
+static id GMSanitizeKeychainDict(id dict, BOOL stripCompletely) {
+    if (dict == nil || ![dict isKindOfClass:[NSDictionary class]]) {
+        return dict;
+    }
+    NSDictionary *src = (NSDictionary *)dict;
+    id rawGroup = src[(id)kSecAttrAccessGroup];
+    if (rawGroup == nil) {
+        return dict;
+    }
+    const char *cGroup = GMUTF8OrNull(rawGroup);
+    NSString *own = GMResolveOwnKeychainAccessGroup();
+    const char *cOwn = GMUTF8OrNull(own);
+    if (!stripCompletely && !gm_moto_should_rewrite_access_group(cGroup, cOwn)) {
+        return dict;
+    }
+    NSMutableDictionary *mut = [[src mutableCopy] autorelease];
+    if (gm_moto_is_restricted_sso_access_group(cGroup) && mut[(id)kSecAttrCreator] == nil) {
+        /* FourCharCode 'SSOR' keeps restricted SSO queries isolated from normal accounts. */
+        mut[(id)kSecAttrCreator] = @(0x53534F52U);
+    }
+    if (stripCompletely || own == nil) {
+        [mut removeObjectForKey:(id)kSecAttrAccessGroup];
+    } else {
+        mut[(id)kSecAttrAccessGroup] = own;
+    }
+    return mut;
+}
+
+static NSURL *GMLocalFallbackAppGroupURL(NSString *groupIdentifier) {
+    const char *cGroup = GMUTF8OrNull(groupIdentifier);
+    char safeName[256];
+    if (!gm_moto_sanitize_group_id(cGroup, safeName, sizeof(safeName))) {
+        return nil;
+    }
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *appSupport = [dirs firstObject];
+    if (appSupport == nil || [appSupport length] == 0) {
+        return nil;
+    }
+    NSString *baseDir = [appSupport stringByAppendingPathComponent:@"GMMotoAppGroups"];
+    NSString *groupDir = [baseDir stringByAppendingPathComponent:[NSString stringWithUTF8String:safeName]];
+    NSURL *url = [NSURL fileURLWithPath:groupDir isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:url
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:NULL];
+    return url;
+}
+
+/* App Group & NSUserDefaults Hooks */
+static NSURL *(*orig_NSFileManager_containerURL)(id, SEL, NSString *) = NULL;
+static NSURL *(*orig_PCCFileManagerProxyImpl_containerURL)(id, SEL, NSString *) = NULL;
+static id (*orig_NSUserDefaults_initWithSuiteName)(id, SEL, NSString *) = NULL;
+
+static NSURL *hook_NSFileManager_containerURL(id self, SEL _cmd, NSString *groupIdentifier) {
+    NSURL *orig = orig_NSFileManager_containerURL(self, _cmd, groupIdentifier);
+    if (orig != nil) {
+        return orig;
+    }
+    return GMLocalFallbackAppGroupURL(groupIdentifier);
+}
+
+static NSURL *hook_PCCFileManagerProxyImpl_containerURL(id self, SEL _cmd, NSString *groupIdentifier) {
+    NSURL *orig = orig_PCCFileManagerProxyImpl_containerURL(self, _cmd, groupIdentifier);
+    if (orig != nil) {
+        return orig;
+    }
+    return GMLocalFallbackAppGroupURL(groupIdentifier);
+}
+
+static id hook_NSUserDefaults_initWithSuiteName(id self, SEL _cmd, NSString *suiteName) {
+    if (gm_moto_is_app_group_identifier(GMUTF8OrNull(suiteName)) &&
+        orig_NSFileManager_containerURL != NULL) {
+        NSURL *realURL = orig_NSFileManager_containerURL(
+            [NSFileManager defaultManager],
+            @selector(containerURLForSecurityApplicationGroupIdentifier:),
+            suiteName);
+        if (realURL == nil) {
+            return orig_NSUserDefaults_initWithSuiteName(self, _cmd, nil);
+        }
+    }
+    return orig_NSUserDefaults_initWithSuiteName(self, _cmd, suiteName);
+}
+
+/* Keychain Access Group & Private Keychain Hooks */
+static BOOL (*orig_SSOKeychainHelper_usePrivate)(id, SEL) = NULL;
+static void (*orig_SSOKeychainHelper_setUsePrivate)(id, SEL, BOOL) = NULL;
+static NSString *(*orig_SSOKeychainHelper_accessGroup)(id, SEL) = NULL;
+static NSString *(*orig_SSOKeychainHelper_sharedAccessGroup)(id, SEL) = NULL;
+static BOOL (*orig_SSOConfiguration_usePrivate)(id, SEL) = NULL;
+static void (*orig_SSOConfiguration_setUsePrivate)(id, SEL, BOOL) = NULL;
+
+static BOOL hook_SSOKeychainHelper_usePrivate(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    (void)orig_SSOKeychainHelper_usePrivate;
+    return YES;
+}
+
+static void hook_SSOKeychainHelper_setUsePrivate(id self, SEL _cmd, BOOL flag) {
+    (void)flag;
+    orig_SSOKeychainHelper_setUsePrivate(self, _cmd, YES);
+}
+
+static NSString *hook_SSOKeychainHelper_accessGroup(id self, SEL _cmd) {
+    NSString *orig = orig_SSOKeychainHelper_accessGroup(self, _cmd);
+    return GMPreferredAccessGroup(orig);
+}
+
+static NSString *hook_SSOKeychainHelper_sharedAccessGroup(id self, SEL _cmd) {
+    NSString *orig = orig_SSOKeychainHelper_sharedAccessGroup(self, _cmd);
+    return GMPreferredAccessGroup(orig);
+}
+
+static BOOL hook_SSOConfiguration_usePrivate(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    (void)orig_SSOConfiguration_usePrivate;
+    return YES;
+}
+
+static void hook_SSOConfiguration_setUsePrivate(id self, SEL _cmd, BOOL flag) {
+    (void)flag;
+    orig_SSOConfiguration_setUsePrivate(self, _cmd, YES);
+}
+
+static NSString *(*orig_SSOFolsomKeychainUtils_sharedAccessGroup)(id, SEL) = NULL;
+static NSString *(*orig_ULRKeychain_accessGroup)(id, SEL) = NULL;
+static BOOL (*orig_ULRKeychain_hasAccess)(id, SEL) = NULL;
+static BOOL (*orig_ULRKeychain_meetsConstraints)(id, SEL, NSError **) = NULL;
+static NSString *(*orig_FitbitStorage_accessGroupWithSuffix)(id, SEL, NSString *) = NULL;
+static NSString *(*orig_YTMXSDKKeychain_accessGroupWithSuffix)(id, SEL, NSString *) = NULL;
+static NSString *(*orig_GNPTINKUtils_prefixedAccessGroup)(id, SEL, NSString *) = NULL;
+static NSString *(*orig_CHMConfiguration_keychainAccessGroup)(id, SEL) = NULL;
+static NSString *(*orig_CHMEncryption_accessGroup)(id, SEL) = NULL;
+static NSString *(*orig_GNPEncryptionConfig_keychainAccessGroup)(id, SEL) = NULL;
+
+static NSString *hook_SSOFolsomKeychainUtils_sharedAccessGroup(id self, SEL _cmd) {
+    return GMPreferredAccessGroup(orig_SSOFolsomKeychainUtils_sharedAccessGroup(self, _cmd));
+}
+
+static NSString *hook_ULRKeychain_accessGroup(id self, SEL _cmd) {
+    return GMPreferredAccessGroup(orig_ULRKeychain_accessGroup(self, _cmd));
+}
+
+static BOOL hook_ULRKeychain_hasAccess(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    (void)orig_ULRKeychain_hasAccess;
+    return YES;
+}
+
+static BOOL hook_ULRKeychain_meetsConstraints(id self, SEL _cmd, NSError **outError) {
+    (void)self;
+    (void)_cmd;
+    (void)orig_ULRKeychain_meetsConstraints;
+    if (outError != NULL) {
+        *outError = nil;
+    }
+    return YES;
+}
+
+static NSString *hook_FitbitStorage_accessGroupWithSuffix(id self, SEL _cmd, NSString *suffix) {
+    return GMPreferredAccessGroup(orig_FitbitStorage_accessGroupWithSuffix(self, _cmd, suffix));
+}
+
+static NSString *hook_YTMXSDKKeychain_accessGroupWithSuffix(id self, SEL _cmd, NSString *suffix) {
+    return GMPreferredAccessGroup(orig_YTMXSDKKeychain_accessGroupWithSuffix(self, _cmd, suffix));
+}
+
+static NSString *hook_GNPTINKUtils_prefixedAccessGroup(id self, SEL _cmd, NSString *suffix) {
+    return GMPreferredAccessGroup(orig_GNPTINKUtils_prefixedAccessGroup(self, _cmd, suffix));
+}
+
+static NSString *hook_CHMConfiguration_keychainAccessGroup(id self, SEL _cmd) {
+    return GMPreferredAccessGroup(orig_CHMConfiguration_keychainAccessGroup(self, _cmd));
+}
+
+static NSString *hook_CHMEncryption_accessGroup(id self, SEL _cmd) {
+    return GMPreferredAccessGroup(orig_CHMEncryption_accessGroup(self, _cmd));
+}
+
+static NSString *hook_GNPEncryptionConfig_keychainAccessGroup(id self, SEL _cmd) {
+    return GMPreferredAccessGroup(orig_GNPEncryptionConfig_keychainAccessGroup(self, _cmd));
+}
+
+/* SecItem Query Sanitizers (with -34018 retry fallback) */
+static int (*orig_SSOKeychainCore_add)(id, SEL, id, id *) = NULL;
+static int (*orig_SSOKeychainCore_copy)(id, SEL, id, id *) = NULL;
+static int (*orig_SSOKeychainCore_update)(id, SEL, id, id) = NULL;
+static int (*orig_SSOKeychainCore_delete)(id, SEL, id) = NULL;
+
+static int hook_SSOKeychainCore_add(id self, SEL _cmd, id query, id *result) {
+    int st = orig_SSOKeychainCore_add(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_SSOKeychainCore_add(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_SSOKeychainCore_copy(id self, SEL _cmd, id query, id *result) {
+    int st = orig_SSOKeychainCore_copy(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_SSOKeychainCore_copy(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_SSOKeychainCore_update(id self, SEL _cmd, id query, id value) {
+    int st = orig_SSOKeychainCore_update(self, _cmd,
+                                         GMSanitizeKeychainDict(query, NO),
+                                         GMSanitizeKeychainDict(value, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_SSOKeychainCore_update(self, _cmd,
+                                         GMSanitizeKeychainDict(query, YES),
+                                         GMSanitizeKeychainDict(value, YES));
+    }
+    return st;
+}
+
+static int hook_SSOKeychainCore_delete(id self, SEL _cmd, id query) {
+    int st = orig_SSOKeychainCore_delete(self, _cmd, GMSanitizeKeychainDict(query, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_SSOKeychainCore_delete(self, _cmd, GMSanitizeKeychainDict(query, YES));
+    }
+    return st;
+}
+
+static int (*orig_FolsomUtils_add)(id, SEL, id, id *) = NULL;
+static int (*orig_FolsomUtils_copy)(id, SEL, id, id *) = NULL;
+static int (*orig_FolsomSvc_update)(id, SEL, id, id) = NULL;
+static int (*orig_FolsomSvc_delete)(id, SEL, id) = NULL;
+
+static int hook_FolsomUtils_add(id self, SEL _cmd, id query, id *result) {
+    int st = orig_FolsomUtils_add(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_FolsomUtils_add(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_FolsomUtils_copy(id self, SEL _cmd, id query, id *result) {
+    int st = orig_FolsomUtils_copy(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_FolsomUtils_copy(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_FolsomSvc_update(id self, SEL _cmd, id query, id value) {
+    int st = orig_FolsomSvc_update(self, _cmd,
+                                   GMSanitizeKeychainDict(query, NO),
+                                   GMSanitizeKeychainDict(value, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_FolsomSvc_update(self, _cmd,
+                                   GMSanitizeKeychainDict(query, YES),
+                                   GMSanitizeKeychainDict(value, YES));
+    }
+    return st;
+}
+
+static int hook_FolsomSvc_delete(id self, SEL _cmd, id query) {
+    int st = orig_FolsomSvc_delete(self, _cmd, GMSanitizeKeychainDict(query, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_FolsomSvc_delete(self, _cmd, GMSanitizeKeychainDict(query, YES));
+    }
+    return st;
+}
+
+static id (*orig_GULKeychainUtils_get)(id, SEL, id, NSError **) = NULL;
+static BOOL (*orig_GULKeychainUtils_set)(id, SEL, id, id, NSError **) = NULL;
+static BOOL (*orig_GULKeychainUtils_remove)(id, SEL, id, NSError **) = NULL;
+static id (*orig_GULKeychainStorage_query)(id, SEL, id, NSString *) = NULL;
+
+static id hook_GULKeychainUtils_get(id self, SEL _cmd, id query, NSError **err) {
+    return orig_GULKeychainUtils_get(self, _cmd, GMSanitizeKeychainDict(query, NO), err);
+}
+
+static BOOL hook_GULKeychainUtils_set(id self, SEL _cmd, id item, id query, NSError **err) {
+    return orig_GULKeychainUtils_set(self, _cmd, item, GMSanitizeKeychainDict(query, NO), err);
+}
+
+static BOOL hook_GULKeychainUtils_remove(id self, SEL _cmd, id query, NSError **err) {
+    return orig_GULKeychainUtils_remove(self, _cmd, GMSanitizeKeychainDict(query, NO), err);
+}
+
+static id hook_GULKeychainStorage_query(id self, SEL _cmd, id key, NSString *accessGroup) {
+    return orig_GULKeychainStorage_query(self, _cmd, key,
+                                         accessGroup != nil ? GMPreferredAccessGroup(accessGroup) : nil);
+}
+
+static int (*orig_FitbitStorage_add)(id, SEL, id, id *) = NULL;
+static int (*orig_FitbitStorage_copy)(id, SEL, id, id *) = NULL;
+static int (*orig_FitbitStorage_update)(id, SEL, id, id) = NULL;
+static int (*orig_FitbitStorage_delete)(id, SEL, id) = NULL;
+
+static int hook_FitbitStorage_add(id self, SEL _cmd, id query, id *result) {
+    int st = orig_FitbitStorage_add(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_FitbitStorage_add(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_FitbitStorage_copy(id self, SEL _cmd, id query, id *result) {
+    int st = orig_FitbitStorage_copy(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_FitbitStorage_copy(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_FitbitStorage_update(id self, SEL _cmd, id query, id value) {
+    int st = orig_FitbitStorage_update(self, _cmd,
+                                       GMSanitizeKeychainDict(query, NO),
+                                       GMSanitizeKeychainDict(value, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_FitbitStorage_update(self, _cmd,
+                                       GMSanitizeKeychainDict(query, YES),
+                                       GMSanitizeKeychainDict(value, YES));
+    }
+    return st;
+}
+
+static int hook_FitbitStorage_delete(id self, SEL _cmd, id query) {
+    int st = orig_FitbitStorage_delete(self, _cmd, GMSanitizeKeychainDict(query, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_FitbitStorage_delete(self, _cmd, GMSanitizeKeychainDict(query, YES));
+    }
+    return st;
+}
+
+static int (*orig_YTMXSDKKeychain_add)(id, SEL, id, id *) = NULL;
+static int (*orig_YTMXSDKKeychain_copy)(id, SEL, id, id *) = NULL;
+static int (*orig_YTMXSDKKeychain_update)(id, SEL, id, id) = NULL;
+static int (*orig_YTMXSDKKeychain_delete)(id, SEL, id) = NULL;
+
+static int hook_YTMXSDKKeychain_add(id self, SEL _cmd, id query, id *result) {
+    int st = orig_YTMXSDKKeychain_add(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_YTMXSDKKeychain_add(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_YTMXSDKKeychain_copy(id self, SEL _cmd, id query, id *result) {
+    int st = orig_YTMXSDKKeychain_copy(self, _cmd, GMSanitizeKeychainDict(query, NO), result);
+    if (st == errSecMissingEntitlement) {
+        st = orig_YTMXSDKKeychain_copy(self, _cmd, GMSanitizeKeychainDict(query, YES), result);
+    }
+    return st;
+}
+
+static int hook_YTMXSDKKeychain_update(id self, SEL _cmd, id query, id value) {
+    int st = orig_YTMXSDKKeychain_update(self, _cmd,
+                                         GMSanitizeKeychainDict(query, NO),
+                                         GMSanitizeKeychainDict(value, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_YTMXSDKKeychain_update(self, _cmd,
+                                         GMSanitizeKeychainDict(query, YES),
+                                         GMSanitizeKeychainDict(value, YES));
+    }
+    return st;
+}
+
+static int hook_YTMXSDKKeychain_delete(id self, SEL _cmd, id query) {
+    int st = orig_YTMXSDKKeychain_delete(self, _cmd, GMSanitizeKeychainDict(query, NO));
+    if (st == errSecMissingEntitlement) {
+        st = orig_YTMXSDKKeychain_delete(self, _cmd, GMSanitizeKeychainDict(query, YES));
+    }
+    return st;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Constructor: Install All Verified Hooks                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -1391,7 +1813,129 @@ static void GMMotoInitialize(void) {
                                 "v48@0:8r^{GMSRPCServiceMethodDescription=*^?**}16@24@32@?40",
                                 (IMP)hook_GMSRPCClient_call, (IMP *)&orig_GMSRPCClient_call);
 
-        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d hooks for VN two-wheeler support",
+        /* Layer 5: Sideload Persistence (Own-Sandbox Keychain & App Group Fallback) */
+        Class fileMgr = objc_getClass("NSFileManager");
+        GMReplaceInstanceMethod(fileMgr, @selector(containerURLForSecurityApplicationGroupIdentifier:), "@24@0:8@16",
+                                (IMP)hook_NSFileManager_containerURL, (IMP *)&orig_NSFileManager_containerURL);
+
+        Class pccFileMgr = objc_getClass("PCCFileManagerProxyImpl");
+        GMReplaceInstanceMethod(pccFileMgr, @selector(containerURLForSecurityApplicationGroupIdentifier:), "@24@0:8@16",
+                                (IMP)hook_PCCFileManagerProxyImpl_containerURL,
+                                (IMP *)&orig_PCCFileManagerProxyImpl_containerURL);
+
+        Class userDefaults = objc_getClass("NSUserDefaults");
+        GMReplaceInstanceMethod(userDefaults, @selector(initWithSuiteName:), "@24@0:8@16",
+                                (IMP)hook_NSUserDefaults_initWithSuiteName,
+                                (IMP *)&orig_NSUserDefaults_initWithSuiteName);
+
+        Class ssoHelper = objc_getClass("SSOKeychainHelper");
+        GMReplaceClassMethod(ssoHelper, @selector(usePrivateKeychain), "B16@0:8",
+                             (IMP)hook_SSOKeychainHelper_usePrivate, (IMP *)&orig_SSOKeychainHelper_usePrivate);
+        GMReplaceClassMethod(ssoHelper, @selector(setUsePrivateKeychain:), "v20@0:8B16",
+                             (IMP)hook_SSOKeychainHelper_setUsePrivate, (IMP *)&orig_SSOKeychainHelper_setUsePrivate);
+        GMReplaceClassMethod(ssoHelper, @selector(accessGroup), "@16@0:8",
+                             (IMP)hook_SSOKeychainHelper_accessGroup, (IMP *)&orig_SSOKeychainHelper_accessGroup);
+        GMReplaceClassMethod(ssoHelper, @selector(sharedAccessGroup), "@16@0:8",
+                             (IMP)hook_SSOKeychainHelper_sharedAccessGroup,
+                             (IMP *)&orig_SSOKeychainHelper_sharedAccessGroup);
+
+        Class ssoConfig = objc_getClass("SSOConfiguration");
+        GMReplaceInstanceMethod(ssoConfig, @selector(usePrivateKeychain), "B16@0:8",
+                                (IMP)hook_SSOConfiguration_usePrivate, (IMP *)&orig_SSOConfiguration_usePrivate);
+        GMReplaceInstanceMethod(ssoConfig, @selector(setUsePrivateKeychain:), "v20@0:8B16",
+                                (IMP)hook_SSOConfiguration_setUsePrivate, (IMP *)&orig_SSOConfiguration_setUsePrivate);
+
+        Class ssoCore = objc_getClass("SSOKeychainCore");
+        GMReplaceClassMethod(ssoCore, @selector(secItemAdd:result:), "i32@0:8@16^@24",
+                             (IMP)hook_SSOKeychainCore_add, (IMP *)&orig_SSOKeychainCore_add);
+        GMReplaceClassMethod(ssoCore, @selector(secItemCopyMatching:result:), "i32@0:8@16^@24",
+                             (IMP)hook_SSOKeychainCore_copy, (IMP *)&orig_SSOKeychainCore_copy);
+        GMReplaceClassMethod(ssoCore, @selector(secItemUpdate:value:), "i32@0:8@16@24",
+                             (IMP)hook_SSOKeychainCore_update, (IMP *)&orig_SSOKeychainCore_update);
+        GMReplaceClassMethod(ssoCore, @selector(secItemDelete:), "i24@0:8@16",
+                             (IMP)hook_SSOKeychainCore_delete, (IMP *)&orig_SSOKeychainCore_delete);
+
+        Class folsomUtils = objc_getClass("SSOFolsomKeychainUtils");
+        GMReplaceInstanceMethod(folsomUtils, @selector(sharedAccessGroup), "@16@0:8",
+                                (IMP)hook_SSOFolsomKeychainUtils_sharedAccessGroup,
+                                (IMP *)&orig_SSOFolsomKeychainUtils_sharedAccessGroup);
+        GMReplaceInstanceMethod(folsomUtils, @selector(secItemAdd:result:), "i32@0:8@16^@24",
+                                (IMP)hook_FolsomUtils_add, (IMP *)&orig_FolsomUtils_add);
+        GMReplaceInstanceMethod(folsomUtils, @selector(secItemCopyMatching:result:), "i32@0:8@16^@24",
+                                (IMP)hook_FolsomUtils_copy, (IMP *)&orig_FolsomUtils_copy);
+
+        Class folsomSvc = objc_getClass("SSOFolsomKeychainServiceImpl");
+        GMReplaceInstanceMethod(folsomSvc, @selector(secItemUpdate:value:), "i32@0:8@16@24",
+                                (IMP)hook_FolsomSvc_update, (IMP *)&orig_FolsomSvc_update);
+        GMReplaceInstanceMethod(folsomSvc, @selector(secItemDelete:), "i24@0:8@16",
+                                (IMP)hook_FolsomSvc_delete, (IMP *)&orig_FolsomSvc_delete);
+
+        Class ulrKeychain = objc_getClass("ULRKeychain");
+        GMReplaceClassMethod(ulrKeychain, @selector(accessGroup), "@16@0:8",
+                             (IMP)hook_ULRKeychain_accessGroup, (IMP *)&orig_ULRKeychain_accessGroup);
+        GMReplaceClassMethod(ulrKeychain, @selector(appHasULRKeychainGroupAccess), "B16@0:8",
+                             (IMP)hook_ULRKeychain_hasAccess, (IMP *)&orig_ULRKeychain_hasAccess);
+        GMReplaceClassMethod(ulrKeychain, @selector(appMeetsKeychainConstraintsWithError:), "B24@0:8^@16",
+                             (IMP)hook_ULRKeychain_meetsConstraints, (IMP *)&orig_ULRKeychain_meetsConstraints);
+
+        Class gulUtils = objc_getClass("GULKeychainUtils");
+        GMReplaceClassMethod(gulUtils, @selector(getItemWithQuery:error:), "@32@0:8@16^@24",
+                             (IMP)hook_GULKeychainUtils_get, (IMP *)&orig_GULKeychainUtils_get);
+        GMReplaceClassMethod(gulUtils, @selector(setItem:withQuery:error:), "B40@0:8@16@24^@32",
+                             (IMP)hook_GULKeychainUtils_set, (IMP *)&orig_GULKeychainUtils_set);
+        GMReplaceClassMethod(gulUtils, @selector(removeItemWithQuery:error:), "B32@0:8@16^@24",
+                             (IMP)hook_GULKeychainUtils_remove, (IMP *)&orig_GULKeychainUtils_remove);
+
+        Class gulStorage = objc_getClass("GULKeychainStorage");
+        GMReplaceInstanceMethod(gulStorage, @selector(keychainQueryWithKey:accessGroup:), "@32@0:8@16@24",
+                                (IMP)hook_GULKeychainStorage_query, (IMP *)&orig_GULKeychainStorage_query);
+
+        Class fitbitStorage = objc_getClass("GMSNavigationInfoFitbitStorage");
+        GMReplaceInstanceMethod(fitbitStorage, @selector(accessGroupWithSuffix:), "@24@0:8@16",
+                                (IMP)hook_FitbitStorage_accessGroupWithSuffix,
+                                (IMP *)&orig_FitbitStorage_accessGroupWithSuffix);
+        GMReplaceInstanceMethod(fitbitStorage, @selector(secItemAdd:result:), "i32@0:8@16^@24",
+                                (IMP)hook_FitbitStorage_add, (IMP *)&orig_FitbitStorage_add);
+        GMReplaceInstanceMethod(fitbitStorage, @selector(secItemCopyMatching:result:), "i32@0:8@16^@24",
+                                (IMP)hook_FitbitStorage_copy, (IMP *)&orig_FitbitStorage_copy);
+        GMReplaceInstanceMethod(fitbitStorage, @selector(secItemUpdate:value:), "i32@0:8@16@24",
+                                (IMP)hook_FitbitStorage_update, (IMP *)&orig_FitbitStorage_update);
+        GMReplaceInstanceMethod(fitbitStorage, @selector(secItemDelete:), "i24@0:8@16",
+                                (IMP)hook_FitbitStorage_delete, (IMP *)&orig_FitbitStorage_delete);
+
+        Class ytmxKeychain = objc_getClass("YTMXSDKKeychain");
+        GMReplaceInstanceMethod(ytmxKeychain, @selector(accessGroupWithSuffix:), "@24@0:8@16",
+                                (IMP)hook_YTMXSDKKeychain_accessGroupWithSuffix,
+                                (IMP *)&orig_YTMXSDKKeychain_accessGroupWithSuffix);
+        GMReplaceInstanceMethod(ytmxKeychain, @selector(secItemAdd:result:), "i32@0:8@16^@24",
+                                (IMP)hook_YTMXSDKKeychain_add, (IMP *)&orig_YTMXSDKKeychain_add);
+        GMReplaceInstanceMethod(ytmxKeychain, @selector(secItemCopyMatching:result:), "i32@0:8@16^@24",
+                                (IMP)hook_YTMXSDKKeychain_copy, (IMP *)&orig_YTMXSDKKeychain_copy);
+        GMReplaceInstanceMethod(ytmxKeychain, @selector(secItemUpdate:value:), "i32@0:8@16@24",
+                                (IMP)hook_YTMXSDKKeychain_update, (IMP *)&orig_YTMXSDKKeychain_update);
+        GMReplaceInstanceMethod(ytmxKeychain, @selector(secItemDelete:), "i24@0:8@16",
+                                (IMP)hook_YTMXSDKKeychain_delete, (IMP *)&orig_YTMXSDKKeychain_delete);
+
+        Class gnpTink = objc_getClass("GNPTINKUtils");
+        GMReplaceClassMethod(gnpTink, @selector(prefixedAccessGroup:), "@24@0:8@16",
+                             (IMP)hook_GNPTINKUtils_prefixedAccessGroup,
+                             (IMP *)&orig_GNPTINKUtils_prefixedAccessGroup);
+
+        Class chmConfig = objc_getClass("CHMConfiguration");
+        GMReplaceInstanceMethod(chmConfig, @selector(keychainAccessGroup), "@16@0:8",
+                                (IMP)hook_CHMConfiguration_keychainAccessGroup,
+                                (IMP *)&orig_CHMConfiguration_keychainAccessGroup);
+
+        Class chmEnc = objc_getClass("CHMEncryption");
+        GMReplaceInstanceMethod(chmEnc, @selector(accessGroup), "@16@0:8",
+                                (IMP)hook_CHMEncryption_accessGroup, (IMP *)&orig_CHMEncryption_accessGroup);
+
+        Class gnpEnc = objc_getClass("GNPEncryptionConfiguration");
+        GMReplaceInstanceMethod(gnpEnc, @selector(keychainAccessGroup), "@16@0:8",
+                                (IMP)hook_GNPEncryptionConfig_keychainAccessGroup,
+                                (IMP *)&orig_GNPEncryptionConfig_keychainAccessGroup);
+
+        os_log_info(gMotoLog, "GMapsMoto loaded: installed %d hooks (VN two-wheeler + sideload persistence)",
                     atomic_load(&gMotoInstalledHooks));
     }
 }
