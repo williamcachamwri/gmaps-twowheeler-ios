@@ -37,9 +37,11 @@
 
 static os_log_t gGlassLog = NULL;
 static atomic_int gGlassInstalledHooks = 0;
+static __thread int gGMGlassReentryDepth = 0;
 
 /* Associated object keys */
 static const void *const kGMGlassBackdropKey = &kGMGlassBackdropKey;
+static const void *const kGMGlassTintKey = &kGMGlassTintKey;
 static const void *const kGMGlassFullnessKey = &kGMGlassFullnessKey;
 static const void *const kGMButtonToneKey = &kGMButtonToneKey;
 static const void *const kGMTabGlassCapsuleKey = &kGMTabGlassCapsuleKey;
@@ -47,6 +49,31 @@ static const void *const kGMTabSelectionLensKey = &kGMTabSelectionLensKey;
 static const void *const kGMModeSelectionPillKey = &kGMModeSelectionPillKey;
 static const void *const kGMVerticalBadgeDiscKey = &kGMVerticalBadgeDiscKey;
 static const void *const kGMSymbolAppliedKey = &kGMSymbolAppliedKey;
+
+static id GMGetObjectIvar(id obj, const char *name) {
+    if (obj == nil || name == NULL) {
+        return nil;
+    }
+    Ivar iv = class_getInstanceVariable([obj class], name);
+    if (iv == NULL) {
+        return nil;
+    }
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (enc == NULL || enc[0] != '@') {
+        return nil;
+    }
+    return object_getIvar(obj, iv);
+}
+
+static BOOL GMColorsEqual(UIColor *a, UIColor *b) {
+    if (a == b) {
+        return YES;
+    }
+    if (a == nil || b == nil) {
+        return NO;
+    }
+    return [a isEqual:b];
+}
 
 static const NSInteger kGMTagGlassBackdrop = 0x676D676C; /* 'gmgl' */
 static const NSInteger kGMTagFullnessLayer = 0x676D6662; /* 'gmfb' */
@@ -361,6 +388,9 @@ static UIImage *GMSFSymbolImage(NSString *primaryName,
                                 NSString *fallbackName,
                                 CGFloat pointSize,
                                 UIImageSymbolWeight weight) {
+    if (![NSThread isMainThread]) {
+        return nil;
+    }
     UIImageSymbolConfiguration *cfg =
         [UIImageSymbolConfiguration configurationWithPointSize:pointSize weight:weight];
     UIImage *img = primaryName ? [UIImage systemImageNamed:primaryName withConfiguration:cfg] : nil;
@@ -573,9 +603,10 @@ static void GMApplyAppleSymbolToButtonIfMatched(UIButton *btn,
     objc_setAssociatedObject(btn, kGMSymbolAppliedKey, symName, OBJC_ASSOCIATION_COPY_NONATOMIC);
     if (@available(iOS 15.0, *)) {
         if (btn.configuration != nil) {
-            UIButtonConfiguration *cfg = [[btn.configuration copy] autorelease];
-            cfg.image = sym;
-            btn.configuration = cfg;
+            /* Never mutate btn.configuration inside layoutSubviews (triggers recursive layout invalidation). */
+            if (btn.imageView != nil) {
+                btn.imageView.image = sym;
+            }
             return;
         }
     }
@@ -655,10 +686,17 @@ static UIVisualEffectView *GMEnsureGlassBackdropInRect(UIView *host,
         glassView.layer.cornerCurve = kCACornerCurveContinuous;
         [host insertSubview:glassView atIndex:0];
         objc_setAssociatedObject(host, kGMGlassBackdropKey, glassView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else if (GMHasNativeUIGlassEffect()) {
-        id eff = glassView.effect;
-        if ([eff respondsToSelector:@selector(setTintColor:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(eff, @selector(setTintColor:), tintColor);
+        objc_setAssociatedObject(glassView, kGMGlassTintKey, tintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        UIColor *prevTint = objc_getAssociatedObject(glassView, kGMGlassTintKey);
+        if (!GMColorsEqual(prevTint, tintColor)) {
+            objc_setAssociatedObject(glassView, kGMGlassTintKey, tintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (GMHasNativeUIGlassEffect()) {
+                UIVisualEffect *freshEff = GMCreateGlassEffect(0 /* Regular */, interactive, tintColor);
+                if (freshEff != nil) {
+                    glassView.effect = freshEff;
+                }
+            }
         }
     }
     if ([host.subviews firstObject] != glassView) {
@@ -711,23 +749,17 @@ static UIColor *GMExtractMaterialFillColor(UIView *v) {
             return v.backgroundColor;
         }
     }
-    Ivar shapedIvar = class_getInstanceVariable([v class], "_shapedLayer");
-    if (shapedIvar != NULL) {
-        id mediator = object_getIvar(v, shapedIvar);
-        if (mediator != nil) {
-            if ([mediator respondsToSelector:@selector(shapedBackgroundColor)]) {
-                UIColor *sc = ((id (*)(id, SEL))objc_msgSend)(mediator, @selector(shapedBackgroundColor));
-                if (sc != nil && sc != [UIColor clearColor]) {
-                    return sc;
-                }
+    id mediator = GMGetObjectIvar(v, "_shapedLayer");
+    if (mediator != nil) {
+        if ([mediator respondsToSelector:@selector(shapedBackgroundColor)]) {
+            UIColor *sc = ((id (*)(id, SEL))objc_msgSend)(mediator, @selector(shapedBackgroundColor));
+            if (sc != nil && sc != [UIColor clearColor]) {
+                return sc;
             }
-            Ivar colorLayerIvar = class_getInstanceVariable([mediator class], "_colorLayer");
-            if (colorLayerIvar != NULL) {
-                CAShapeLayer *cl = object_getIvar(mediator, colorLayerIvar);
-                if ([cl isKindOfClass:[CAShapeLayer class]] && cl.fillColor != NULL) {
-                    return [UIColor colorWithCGColor:cl.fillColor];
-                }
-            }
+        }
+        CAShapeLayer *cl = GMGetObjectIvar(mediator, "_colorLayer");
+        if ([cl isKindOfClass:[CAShapeLayer class]] && cl.fillColor != NULL) {
+            return [UIColor colorWithCGColor:cl.fillColor];
         }
     }
     if ([v.layer respondsToSelector:@selector(shapedBackgroundColor)]) {
@@ -736,14 +768,11 @@ static UIColor *GMExtractMaterialFillColor(UIView *v) {
             return sc;
         }
     }
-    Ivar bgDictIvar = class_getInstanceVariable([v class], "_backgroundColors");
-    if (bgDictIvar != NULL) {
-        NSDictionary *dict = object_getIvar(v, bgDictIvar);
-        if ([dict isKindOfClass:[NSDictionary class]]) {
-            UIColor *c = dict[@(UIControlStateNormal)];
-            if ([c isKindOfClass:[UIColor class]] && c != [UIColor clearColor]) {
-                return c;
-            }
+    NSDictionary *dict = GMGetObjectIvar(v, "_backgroundColors");
+    if ([dict isKindOfClass:[NSDictionary class]]) {
+        UIColor *c = dict[@(UIControlStateNormal)];
+        if ([c isKindOfClass:[UIColor class]] && c != [UIColor clearColor]) {
+            return c;
         }
     }
     if (@available(iOS 15.0, *)) {
@@ -811,81 +840,58 @@ static GMButtonTone GMClassifyAndCacheButtonTone(UIView *v, UIColor *candidateCo
 }
 
 /* Clears ALL Material background layers (MDCShapeMediator, MDCShapedShadowLayer,
- * UIButtonConfiguration, QTMButton, Ripple/Ink, shadows) so ONLY our Liquid Glass shows. */
+ * UIButtonConfiguration background subview, Ripple/Ink, shadows) WITHOUT triggering
+ * recursive setter/layout loops! */
 static void GMClearMaterialBackingLayers(UIView *v) {
     if (v == nil) {
         return;
     }
-    v.backgroundColor = [UIColor clearColor];
+    if (v.backgroundColor != nil && ![v.backgroundColor isEqual:[UIColor clearColor]]) {
+        v.backgroundColor = [UIColor clearColor];
+    }
     v.layer.backgroundColor = NULL;
     v.layer.borderWidth = 0.0;
     GMStripMaterialShadows(v);
 
-    /* 1. MDCShapeMediator (_shapedLayer on MDCButton / MDCFloatingButton / MDCChipView) */
-    Ivar shapedIvar = class_getInstanceVariable([v class], "_shapedLayer");
-    if (shapedIvar != NULL) {
-        id mediator = object_getIvar(v, shapedIvar);
-        if (mediator != nil) {
-            if ([mediator respondsToSelector:@selector(setShapedBackgroundColor:)]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(mediator, @selector(setShapedBackgroundColor:), [UIColor clearColor]);
-            }
-            if ([mediator respondsToSelector:@selector(setShapedBorderWidth:)]) {
-                ((void (*)(id, SEL, double))objc_msgSend)(mediator, @selector(setShapedBorderWidth:), 0.0);
-            }
-            Ivar clIvar = class_getInstanceVariable([mediator class], "_colorLayer");
-            if (clIvar != NULL) {
-                CAShapeLayer *cl = object_getIvar(mediator, clIvar);
-                if ([cl isKindOfClass:[CALayer class]]) {
-                    cl.fillColor = NULL;
-                    cl.strokeColor = NULL;
-                    cl.hidden = YES;
-                }
-            }
-            Ivar slIvar = class_getInstanceVariable([mediator class], "_shapeLayer");
-            if (slIvar != NULL) {
-                CAShapeLayer *sl = object_getIvar(mediator, slIvar);
-                if ([sl isKindOfClass:[CALayer class]]) {
-                    sl.fillColor = NULL;
-                    sl.strokeColor = NULL;
-                    sl.hidden = YES;
-                }
-            }
-        }
-    }
-
-    /* 2. MDCShapedShadowLayer directly as v.layer */
-    if ([v.layer respondsToSelector:@selector(setShapedBackgroundColor:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(v.layer, @selector(setShapedBackgroundColor:), [UIColor clearColor]);
-    }
-    if ([v.layer respondsToSelector:@selector(setShapedBorderWidth:)]) {
-        ((void (*)(id, SEL, double))objc_msgSend)(v.layer, @selector(setShapedBorderWidth:), 0.0);
-    }
-    Ivar layerColorIvar = class_getInstanceVariable([v.layer class], "_colorLayer");
-    if (layerColorIvar != NULL) {
-        CAShapeLayer *cl = object_getIvar(v.layer, layerColorIvar);
+    /* 1. Directly hide MDCShapeMediator._colorLayer & _shapeLayer (no setter side-effects!) */
+    id mediator = GMGetObjectIvar(v, "_shapedLayer");
+    if (mediator != nil) {
+        CAShapeLayer *cl = GMGetObjectIvar(mediator, "_colorLayer");
         if ([cl isKindOfClass:[CALayer class]]) {
             cl.fillColor = NULL;
             cl.strokeColor = NULL;
             cl.hidden = YES;
         }
-    }
-
-    /* 3. Hide Google's partial M3CMaterialGlassEffectView if present (prevents double glass) */
-    Ivar gEffIvar = class_getInstanceVariable([v class], "_glassEffectView");
-    if (gEffIvar != NULL) {
-        UIView *m3Glass = object_getIvar(v, gEffIvar);
-        if ([m3Glass isKindOfClass:[UIView class]]) {
-            m3Glass.hidden = YES;
-            m3Glass.alpha = 0.0;
+        CAShapeLayer *sl = GMGetObjectIvar(mediator, "_shapeLayer");
+        if ([sl isKindOfClass:[CALayer class]]) {
+            sl.fillColor = NULL;
+            sl.strokeColor = NULL;
+            sl.hidden = YES;
         }
     }
 
-    if ([v respondsToSelector:@selector(setElevation:forState:)]) {
-        ((void (*)(id, SEL, double, UIControlState))objc_msgSend)(v, @selector(setElevation:forState:), 0.0, UIControlStateNormal);
-        ((void (*)(id, SEL, double, UIControlState))objc_msgSend)(v, @selector(setElevation:forState:), 0.0, UIControlStateHighlighted);
+    /* 2. Directly hide MDCShapedShadowLayer._colorLayer & _shapeLayer on v.layer */
+    CAShapeLayer *lcl = GMGetObjectIvar(v.layer, "_colorLayer");
+    if ([lcl isKindOfClass:[CALayer class]]) {
+        lcl.fillColor = NULL;
+        lcl.strokeColor = NULL;
+        lcl.hidden = YES;
+    }
+    CAShapeLayer *lsl = GMGetObjectIvar(v.layer, "_shapeLayer");
+    if ([lsl isKindOfClass:[CALayer class]]) {
+        lsl.fillColor = NULL;
+        lsl.strokeColor = NULL;
+        lsl.hidden = YES;
     }
 
-    /* Hide any Material Shadow sublayers on v.layer */
+    /* 3. Hide Google's partial M3CMaterialGlassEffectView if present (prevents double glass) */
+    UIView *m3Glass = GMGetObjectIvar(v, "_glassEffectView");
+    if ([m3Glass isKindOfClass:[UIView class]]) {
+        m3Glass.hidden = YES;
+        m3Glass.alpha = 0.0;
+    }
+
+    /* Hide any Material Shadow or Shape sublayers on v.layer */
     for (CALayer *subL in v.layer.sublayers) {
         const char *lcn = class_getName([subL class]);
         if (lcn != NULL && (strstr(lcn, "Shadow") != NULL || strstr(lcn, "MDCShape") != NULL)) {
@@ -894,36 +900,16 @@ static void GMClearMaterialBackingLayers(UIView *v) {
         }
     }
 
-    /* 4. UIButton background image & UIButtonConfiguration (M3CButton / iOS 15+ UIButton) */
+    /* 4. Hide UIButtonConfiguration's private system background subview (never mutate .configuration in layoutSubviews!) */
     if ([v isKindOfClass:[UIButton class]]) {
         UIButton *b = (UIButton *)v;
         if ([b backgroundImageForState:UIControlStateNormal] != nil) {
             [b setBackgroundImage:nil forState:UIControlStateNormal];
             [b setBackgroundImage:nil forState:UIControlStateHighlighted];
         }
-        if (@available(iOS 15.0, *)) {
-            UIButtonConfiguration *cfg = b.configuration;
-            if (cfg != nil) {
-                BOOL needsCfgFix = NO;
-                if (cfg.background.backgroundColor != nil &&
-                    ![cfg.background.backgroundColor isEqual:[UIColor clearColor]]) {
-                    needsCfgFix = YES;
-                }
-                if (cfg.background.strokeWidth > 0.01 || cfg.background.visualEffect != nil) {
-                    needsCfgFix = YES;
-                }
-                if (needsCfgFix) {
-                    UIButtonConfiguration *copyCfg = [[cfg copy] autorelease];
-                    copyCfg.background.backgroundColor = [UIColor clearColor];
-                    copyCfg.background.strokeWidth = 0.0;
-                    copyCfg.background.visualEffect = nil;
-                    b.configuration = copyCfg;
-                }
-            }
-        }
     }
 
-    /* 5. Hide Material ripple / ink subviews */
+    /* 5. Hide Material ripple / ink / shadow / UIButtonConfiguration system background subviews */
     for (UIView *sub in v.subviews) {
         if (sub.tag == kGMTagGlassBackdrop || sub.tag == kGMTagFullnessLayer ||
             sub.tag == kGMTagBadgeDisc || sub.tag == kGMTagModeLens) {
@@ -933,8 +919,12 @@ static void GMClearMaterialBackingLayers(UIView *v) {
         if (cname != NULL &&
             (strstr(cname, "Ripple") != NULL ||
              strstr(cname, "Ink") != NULL ||
-             strstr(cname, "Shadow") != NULL)) {
+             strstr(cname, "Shadow") != NULL ||
+             strstr(cname, "SystemBackground") != NULL ||
+             strstr(cname, "ButtonBackground") != NULL ||
+             strstr(cname, "MaterialGlassEffectView") != NULL)) {
             sub.hidden = YES;
+            sub.alpha = 0.0;
         }
     }
 }
@@ -1079,9 +1069,11 @@ static BOOL hook_GNP_liquidGlassSheet(id self, SEL _cmd) {
 /* -------------------------------------------------------------------------- */
 
 static void GMUpdateDraggableSheetGlass(UIView *cardView) {
-    if (cardView == nil || cardView.bounds.size.width < 100.0 || cardView.bounds.size.height < 40.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        cardView == nil || cardView.bounds.size.width < 100.0 || cardView.bounds.size.height < 40.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     UIWindow *win = cardView.window;
     double winH = win ? win.bounds.size.height : [UIScreen mainScreen].bounds.size.height;
     double safeTop = win ? win.safeAreaInsets.top : 47.0;
@@ -1155,6 +1147,7 @@ static void GMUpdateDraggableSheetGlass(UIView *cardView) {
     cardView.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(cardView);
     GMClearOpaqueNeutralBackgrounds(cardView, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void (*orig_ZENDraggableCardView_layout)(id, SEL) = NULL;
@@ -1193,6 +1186,10 @@ static void hook_ZENDraggableCardView_updateContentPos(id self, SEL _cmd, double
 
 static void hook_ZENFullscreenCardView_layout(id self, SEL _cmd) {
     orig_ZENFullscreenCardView_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     UIVisualEffectView *gv = GMEnsureGlassBackdrop(v, NO, nil, 0.0);
@@ -1211,10 +1208,15 @@ static void hook_ZENFullscreenCardView_layout(id self, SEL _cmd) {
         }
     }
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_ZENCardHeaderView_layout(id self, SEL _cmd) {
     orig_ZENCardHeaderView_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     for (UIView *sub in v.subviews) {
@@ -1233,6 +1235,7 @@ static void hook_ZENCardHeaderView_layout(id self, SEL _cmd) {
             }
         }
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_ZENCardHeaderView_updateDivider(id self, SEL _cmd) {
@@ -1340,20 +1343,21 @@ static void (*orig_GMDCOpenSearchBar_layout)(id, SEL) = NULL;
 static void (*orig_AZChip_layout)(id, SEL) = NULL;
 static void (*orig_AZChip_setHighlighted)(id, SEL, BOOL) = NULL;
 static void (*orig_MDCChip_layout)(id, SEL) = NULL;
-static void (*orig_MDCChip_updateBg)(id, SEL) = NULL;
 static void (*orig_AZLabeledIcon_layout)(id, SEL) = NULL;
 static void (*orig_AZDiscoveryShortcut_layout)(id, SEL) = NULL;
 
 static void GMStyleSearchCapsule(UIView *v) {
-    if (v == nil || v.bounds.size.height < 24.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || v == nil || v.bounds.size.height < 24.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
     CGFloat radius = fmin(v.bounds.size.height * 0.5, 26.0);
     v.layer.cornerRadius = radius;
     v.layer.cornerCurve = kCACornerCurveContinuous;
     GMEnsureGlassBackdrop(v, YES, nil, radius);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZOmniboxBg_layout(id self, SEL _cmd) {
@@ -1393,12 +1397,15 @@ static CGRect GMChipVisibleRect(UIControl *chip) {
     CGRect bounds = chip.bounds;
     Ivar insIvar = class_getInstanceVariable([chip class], "_currentVisibleAreaInsets");
     if (insIvar != NULL) {
-        ptrdiff_t off = ivar_getOffset(insIvar);
-        UIEdgeInsets insets;
-        memcpy(&insets, ((const char *)chip) + off, sizeof(UIEdgeInsets));
-        CGRect insetRect = UIEdgeInsetsInsetRect(bounds, insets);
-        if (insetRect.size.width >= 24.0 && insetRect.size.height >= 20.0) {
-            return insetRect;
+        const char *enc = ivar_getTypeEncoding(insIvar);
+        if (enc != NULL && strncmp(enc, "{UIEdgeInsets", 13) == 0) {
+            ptrdiff_t off = ivar_getOffset(insIvar);
+            UIEdgeInsets insets;
+            memcpy(&insets, ((const char *)chip) + off, sizeof(UIEdgeInsets));
+            CGRect insetRect = UIEdgeInsetsInsetRect(bounds, insets);
+            if (insetRect.size.width >= 24.0 && insetRect.size.height >= 20.0) {
+                return insetRect;
+            }
         }
     }
     return bounds;
@@ -1475,16 +1482,18 @@ static void GMStyleVerticalCircularBadge(UIView *host, UIImageView *iconView, NS
 }
 
 static void GMStyleLiquidGlassChip(UIControl *chip) {
-    if (chip == nil || chip.bounds.size.height < 20.0 || chip.bounds.size.width < 24.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        chip == nil || chip.bounds.size.height < 20.0 || chip.bounds.size.width < 24.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     NSString *hint = GMJoinedLabelHint(chip);
 
     /* Case A: Vertical circular icon+label badge (Timeline, Maps, Contribute shortcuts) */
     if (GMIsVerticalBadgeChip(chip)) {
-        Ivar iv = class_getInstanceVariable([chip class], "_imageView");
-        UIImageView *imgV = (iv != NULL) ? object_getIvar(chip, iv) : nil;
+        UIImageView *imgV = GMGetObjectIvar(chip, "_imageView");
         GMStyleVerticalCircularBadge(chip, [imgV isKindOfClass:[UIImageView class]] ? imgV : nil, hint);
+        gGMGlassReentryDepth--;
         return;
     }
 
@@ -1564,6 +1573,7 @@ static void GMStyleLiquidGlassChip(UIControl *chip) {
             sub.backgroundColor = [UIColor clearColor];
         }
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZChip_layout(id self, SEL _cmd) {
@@ -1578,38 +1588,44 @@ static void hook_AZChip_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
 
 static void hook_MDCChip_layout(id self, SEL _cmd) {
     orig_MDCChip_layout(self, _cmd);
-    GMStyleLiquidGlassChip((UIControl *)self);
-}
-
-static void hook_MDCChip_updateBg(id self, SEL _cmd) {
-    orig_MDCChip_updateBg(self, _cmd);
+    static Class sAZChipClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ sAZChipClass = objc_getClass("AZConcreteChipView"); });
+    if (sAZChipClass != Nil && [self isKindOfClass:sAZChipClass]) {
+        return; /* Styled once after AZConcreteChipView finishes layoutSubviews */
+    }
     GMStyleLiquidGlassChip((UIControl *)self);
 }
 
 static void hook_AZLabeledIcon_layout(id self, SEL _cmd) {
     orig_AZLabeledIcon_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
-    Ivar btnIvar = class_getInstanceVariable([self class], "_button");
-    UIButton *btn = (btnIvar != NULL) ? object_getIvar(self, btnIvar) : nil;
+    UIButton *btn = GMGetObjectIvar(self, "_button");
     if ([btn isKindOfClass:[UIButton class]]) {
         GMStyleVerticalCircularBadge(btn, btn.imageView, GMJoinedLabelHint(btn));
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZDiscoveryShortcut_layout(id self, SEL _cmd) {
     orig_AZDiscoveryShortcut_layout(self, _cmd);
-    UIView *v = (UIView *)self;
-    Ivar bgImgIvar = class_getInstanceVariable([self class], "_backgroundColorImageView");
-    if (bgImgIvar != NULL) {
-        UIView *bgImg = object_getIvar(self, bgImgIvar);
-        if ([bgImg isKindOfClass:[UIView class]]) {
-            bgImg.hidden = YES;
-        }
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
     }
-    Ivar iconIvar = class_getInstanceVariable([self class], "_iconImageView");
-    UIImageView *iconV = (iconIvar != NULL) ? object_getIvar(self, iconIvar) : nil;
+    gGMGlassReentryDepth++;
+    UIView *v = (UIView *)self;
+    UIView *bgImg = GMGetObjectIvar(self, "_backgroundColorImageView");
+    if ([bgImg isKindOfClass:[UIView class]]) {
+        bgImg.hidden = YES;
+    }
+    UIImageView *iconV = GMGetObjectIvar(self, "_iconImageView");
     GMStyleVerticalCircularBadge(v, [iconV isKindOfClass:[UIImageView class]] ? iconV : nil, GMJoinedLabelHint(v));
+    gGMGlassReentryDepth--;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1617,10 +1633,7 @@ static void hook_AZDiscoveryShortcut_layout(id self, SEL _cmd) {
 /* -------------------------------------------------------------------------- */
 
 static void (*orig_MDCFloatingButton_layout)(id, SEL) = NULL;
-static void (*orig_MDCButton_updateBg)(id, SEL) = NULL;
 static void (*orig_M3CButton_layout)(id, SEL) = NULL;
-static void (*orig_M3CButton_updateColors)(id, SEL) = NULL;
-static void (*orig_M3CButton_updateShadows)(id, SEL) = NULL;
 static void (*orig_M3CButton_setHighlighted)(id, SEL, BOOL) = NULL;
 static void (*orig_AZCompassButton_layout)(id, SEL) = NULL;
 static void (*orig_AZWeatherButton_layout)(id, SEL) = NULL;
@@ -1631,14 +1644,16 @@ static void (*orig_GDSRectFAB_setHighlighted)(id, SEL, BOOL) = NULL;
 static void (*orig_AZFABController_redraw)(id, SEL, id) = NULL;
 
 static void GMStyleFloatingMapControl(UIView *btn, BOOL allowSymbolSwap) {
-    if (btn == nil || btn.bounds.size.width < 24.0 || btn.bounds.size.height < 24.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        btn == nil || btn.bounds.size.width < 24.0 || btn.bounds.size.height < 24.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     NSString *hint = GMJoinedLabelHint(btn);
     UIColor *origColor = GMExtractMaterialFillColor(btn);
     GMButtonTone tone = GMClassifyAndCacheButtonTone(btn, origColor, hint);
 
-    /* Strip MDCShapeMediator, MDCShadowLayer, UIButtonConfiguration, ripples! */
+    /* Strip MDCShapeMediator, MDCShadowLayer, UIButtonConfiguration background subview, ripples! */
     GMClearMaterialBackingLayers(btn);
 
     /* Apple Maps floating map controls are crisp full circles (or full pill if wide). */
@@ -1682,20 +1697,19 @@ static void GMStyleFloatingMapControl(UIView *btn, BOOL allowSymbolSwap) {
             GMApplyAppleSymbolToButtonIfMatched(uiBtn, effectiveHint, 21.0, UIImageSymbolWeightSemibold);
         }
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_MDCFloatingButton_layout(id self, SEL _cmd) {
     orig_MDCFloatingButton_layout(self, _cmd);
+    static Class sCompassClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ sCompassClass = objc_getClass("AZCompassButton"); });
+    if (sCompassClass != Nil && [self isKindOfClass:sCompassClass]) {
+        return; /* Styled once after AZCompassButton finishes layoutSubviews */
+    }
     BOOL isCompass = [NSStringFromClass([self class]) rangeOfString:@"Compass"].location != NSNotFound;
     GMStyleFloatingMapControl((UIView *)self, !isCompass);
-}
-
-static void hook_MDCButton_updateBg(id self, SEL _cmd) {
-    orig_MDCButton_updateBg(self, _cmd);
-    if ([self isKindOfClass:objc_getClass("MDCFloatingButton")]) {
-        BOOL isCompass = [NSStringFromClass([self class]) rangeOfString:@"Compass"].location != NSNotFound;
-        GMStyleFloatingMapControl((UIView *)self, !isCompass);
-    }
 }
 
 static BOOL GMIsFloatingM3CButton(UIView *v) {
@@ -1725,22 +1739,6 @@ static void hook_M3CButton_layout(id self, SEL _cmd) {
     }
 }
 
-static void hook_M3CButton_updateColors(id self, SEL _cmd) {
-    orig_M3CButton_updateColors(self, _cmd);
-    UIView *v = (UIView *)self;
-    if (GMIsFloatingM3CButton(v)) {
-        GMStyleFloatingMapControl(v, YES);
-    }
-}
-
-static void hook_M3CButton_updateShadows(id self, SEL _cmd) {
-    orig_M3CButton_updateShadows(self, _cmd);
-    UIView *v = (UIView *)self;
-    if (GMIsFloatingM3CButton(v)) {
-        GMStripMaterialShadows(v);
-    }
-}
-
 static void hook_M3CButton_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
     orig_M3CButton_setHighlighted(self, _cmd, highlighted);
     GMApplySpringHighlight((UIView *)self, highlighted);
@@ -1748,11 +1746,13 @@ static void hook_M3CButton_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
 
 static void hook_GDSCircularFAB_layout(id self, SEL _cmd) {
     orig_GDSCircularFAB_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
-    Ivar btnIvar = class_getInstanceVariable([self class], "_button");
-    UIView *inner = (btnIvar != NULL) ? object_getIvar(self, btnIvar) : nil;
+    UIView *inner = GMGetObjectIvar(self, "_button");
     if ([inner isKindOfClass:[UIView class]]) {
         GMStyleFloatingMapControl(inner, YES);
     }
@@ -1765,11 +1765,13 @@ static void hook_GDSCircularFAB_setHighlighted(id self, SEL _cmd, BOOL highlight
 
 static void hook_GDSRectFAB_layout(id self, SEL _cmd) {
     orig_GDSRectFAB_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
-    Ivar btnIvar = class_getInstanceVariable([self class], "_button");
-    UIView *inner = (btnIvar != NULL) ? object_getIvar(self, btnIvar) : nil;
+    UIView *inner = GMGetObjectIvar(self, "_button");
     if ([inner isKindOfClass:[UIView class]]) {
         GMStyleFloatingMapControl(inner, YES);
     }
@@ -1782,8 +1784,10 @@ static void hook_GDSRectFAB_setHighlighted(id self, SEL _cmd, BOOL highlighted) 
 
 static void hook_AZFABController_redraw(id self, SEL _cmd, id state) {
     orig_AZFABController_redraw(self, _cmd, state);
-    Ivar btnIvar = class_getInstanceVariable([self class], "_button");
-    UIView *btn = (btnIvar != NULL) ? object_getIvar(self, btnIvar) : nil;
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    UIView *btn = GMGetObjectIvar(self, "_button");
     if ([btn isKindOfClass:[UIView class]]) {
         GMStyleFloatingMapControl(btn, YES);
     }
@@ -1797,13 +1801,18 @@ static void hook_AZCompassButton_layout(id self, SEL _cmd) {
 
 static void hook_AZWeatherButton_layout(id self, SEL _cmd) {
     orig_AZWeatherButton_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     UIView *v = (UIView *)self;
     if (v.bounds.size.height >= 24.0) {
+        gGMGlassReentryDepth++;
         GMClearMaterialBackingLayers(v);
         CGFloat radius = v.bounds.size.height * 0.5;
         v.layer.cornerRadius = radius;
         v.layer.cornerCurve = kCACornerCurveContinuous;
         GMEnsureGlassBackdrop(v, YES, nil, radius);
+        gGMGlassReentryDepth--;
     }
 }
 
@@ -1821,19 +1830,20 @@ static void (*orig_AZTransitTripFooter_layout)(id, SEL) = NULL;
 
 static void hook_GDSAdaptableButton_layout(id self, SEL _cmd) {
     orig_GDSAdaptableButton_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     UIView *v = (UIView *)self;
     CGFloat w = v.bounds.size.width;
     CGFloat h = v.bounds.size.height;
     if (w < 24.0 || h < 24.0) {
         return;
     }
+    gGMGlassReentryDepth++;
 
-    Ivar bgIvar = class_getInstanceVariable([self class], "_backgroundView");
-    UIView *bgView = (bgIvar != NULL) ? object_getIvar(self, bgIvar) : nil;
-    Ivar customBgIvar = class_getInstanceVariable([self class], "_customBackgroundView");
-    UIView *customBg = (customBgIvar != NULL) ? object_getIvar(self, customBgIvar) : nil;
-    Ivar btnIvar = class_getInstanceVariable([self class], "_button");
-    UIButton *innerBtn = (btnIvar != NULL) ? object_getIvar(self, btnIvar) : nil;
+    UIView *bgView = GMGetObjectIvar(self, "_backgroundView");
+    UIView *customBg = GMGetObjectIvar(self, "_customBackgroundView");
+    UIButton *innerBtn = GMGetObjectIvar(self, "_button");
 
     NSString *hint = GMJoinedLabelHint(v);
     if (hint.length == 0 && innerBtn != nil) {
@@ -1915,6 +1925,7 @@ static void hook_GDSAdaptableButton_layout(id self, SEL _cmd) {
         CGFloat symPt = isCompactCircle ? 17.0 : 16.0;
         GMApplyAppleSymbolToButtonIfMatched(innerBtn, hint, symPt, UIImageSymbolWeightSemibold);
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_GDSAdaptableButton_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
@@ -1924,29 +1935,25 @@ static void hook_GDSAdaptableButton_setHighlighted(id self, SEL _cmd, BOOL highl
 
 /* Strip hard opaque white bottom footer bars inside Placesheet & Directions sheets! */
 static void GMClearSheetFooterBar(UIView *bar) {
-    if (bar == nil) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || bar == nil) {
         return;
     }
+    gGMGlassReentryDepth++;
     bar.backgroundColor = [UIColor clearColor];
     bar.layer.backgroundColor = NULL;
     GMStripMaterialShadows(bar);
-    Ivar divIvar = class_getInstanceVariable([bar class], "_dividerView");
-    if (divIvar != NULL) {
-        UIView *div = object_getIvar(bar, divIvar);
-        if ([div isKindOfClass:[UIView class]]) {
-            div.backgroundColor = [UIColor separatorColor];
-            div.alpha = 0.25;
-        }
+    UIView *div = GMGetObjectIvar(bar, "_dividerView");
+    if ([div isKindOfClass:[UIView class]]) {
+        div.backgroundColor = [UIColor separatorColor];
+        div.alpha = 0.25;
     }
-    Ivar shIvar = class_getInstanceVariable([bar class], "_shadowView");
-    if (shIvar != NULL) {
-        UIView *sh = object_getIvar(bar, shIvar);
-        if ([sh isKindOfClass:[UIView class]]) {
-            sh.hidden = YES;
-        }
+    UIView *sh = GMGetObjectIvar(bar, "_shadowView");
+    if ([sh isKindOfClass:[UIView class]]) {
+        sh.hidden = YES;
     }
     /* Clear container / content views inside the bar */
     GMClearOpaqueNeutralBackgrounds(bar, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZTBottomBar_layout(id self, SEL _cmd) {
@@ -1978,11 +1985,9 @@ static void hook_AZTransitTripFooter_layout(id self, SEL _cmd) {
 /* 7. Floating 2-Tab Apple Maps Liquid Glass Bottom Bar (Contribute Removed!) */
 /* -------------------------------------------------------------------------- */
 
-static void (*orig_AZBottomTabBar_setTabItems)(id, SEL, id) = NULL;
 static void (*orig_AZBottomTabBar_layout)(id, SEL) = NULL;
 static void (*orig_AZBottomTabBar_setSelected)(id, SEL, id) = NULL;
 static void (*orig_AZTabBtn_layout)(id, SEL) = NULL;
-static void (*orig_AZTabBtn_setBg)(id, SEL, id) = NULL;
 static void (*orig_AZTabBtn_setSelected)(id, SEL, BOOL) = NULL;
 static void (*orig_AZTabBtn_setHighlighted)(id, SEL, BOOL) = NULL;
 static void (*orig_AZTabBtn_updateTint)(id, SEL) = NULL;
@@ -1994,33 +1999,34 @@ static BOOL GMIsContributeTabItem(id tabBar, id item) {
         return NO;
     }
     /* 1. Exact ivar identity match against AZBottomTabBarController._contributeTabBarItem */
-    if (tabBar != nil) {
-        Ivar delIvar = class_getInstanceVariable([tabBar class], "_delegate");
-        if (delIvar != NULL) {
-            id del = object_getIvar(tabBar, delIvar);
-            if (del != nil) {
-                Ivar contribIvar = class_getInstanceVariable([del class], "_contributeTabBarItem");
-                if (contribIvar != NULL && object_getIvar(del, contribIvar) == item) {
-                    return YES;
-                }
-            }
+    if (tabBar != nil && [tabBar respondsToSelector:@selector(delegate)]) {
+        id del = ((id (*)(id, SEL))objc_msgSend)(tabBar, @selector(delegate));
+        if (del != nil && GMGetObjectIvar(del, "_contributeTabBarItem") == item) {
+            return YES;
         }
     }
     /* 2. Fallback localized title check */
     if ([item respondsToSelector:@selector(title)]) {
-        NSString *t = [((id (*)(id, SEL))objc_msgSend)(item, @selector(title)) lowercaseString];
-        if (GMStringContainsAny(t, @[@"đóng góp", @"contribute"])) {
-            return YES;
+        id rawTitle = ((id (*)(id, SEL))objc_msgSend)(item, @selector(title));
+        if ([rawTitle isKindOfClass:[NSString class]]) {
+            NSString *t = [(NSString *)rawTitle lowercaseString];
+            if (GMStringContainsAny(t, @[@"đóng góp", @"contribute"])) {
+                return YES;
+            }
         }
     }
     return NO;
 }
 
 static UIImage *GMAppleTabIconForItem(id item, BOOL selected) {
-    if (item == nil || ![item respondsToSelector:@selector(title)]) {
+    if (![NSThread isMainThread] || item == nil || ![item respondsToSelector:@selector(title)]) {
         return nil;
     }
-    NSString *t = [((id (*)(id, SEL))objc_msgSend)(item, @selector(title)) lowercaseString];
+    id rawTitle = ((id (*)(id, SEL))objc_msgSend)(item, @selector(title));
+    if (![rawTitle isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *t = [(NSString *)rawTitle lowercaseString];
     if (GMStringContainsAny(t, @[@"khám phá", @"explore"])) {
         return GMSFSymbolImage(selected ? @"map.fill" : @"map", nil, 20.0, UIImageSymbolWeightMedium);
     }
@@ -2049,56 +2055,39 @@ static id hook_AZTabItem_selectedIcon(id self, SEL _cmd) {
     return orig_AZTabItem_selectedIcon(self, _cmd);
 }
 
-static void hook_AZBottomTabBar_setTabItems(id self, SEL _cmd, id items) {
-    if ([items isKindOfClass:[NSArray class]] && [(NSArray *)items count] > 2) {
-        NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:[(NSArray *)items count]];
-        for (id item in (NSArray *)items) {
-            if (!GMIsContributeTabItem(self, item)) {
-                [filtered addObject:item];
-            }
-        }
-        if (filtered.count >= 2 && filtered.count < [(NSArray *)items count]) {
-            orig_AZBottomTabBar_setTabItems(self, _cmd, filtered);
-            return;
-        }
-    }
-    orig_AZBottomTabBar_setTabItems(self, _cmd, items);
-}
-
-static void GMStripQTMTabButtonBackground(id tabBtn) {
+static void GMStripQTMTabButtonBackgroundCore(id tabBtn) {
     if (![tabBtn isKindOfClass:[UIView class]]) {
         return;
     }
     UIView *v = (UIView *)tabBtn;
     v.opaque = NO;
-    v.backgroundColor = [UIColor clearColor];
+    if (v.backgroundColor != nil && ![v.backgroundColor isEqual:[UIColor clearColor]]) {
+        v.backgroundColor = [UIColor clearColor];
+    }
     v.layer.backgroundColor = NULL;
     GMStripMaterialShadows(v);
 
     /* QTMButton paints an opaque white rectangle via _enabledBackgroundColor / _flatButtonHasOpaqueBackground! */
-    if ([tabBtn respondsToSelector:@selector(setFlatButtonHasOpaqueBackground:)]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(tabBtn, @selector(setFlatButtonHasOpaqueBackground:), NO);
-    }
-    if ([tabBtn respondsToSelector:@selector(setEnabledBackgroundColor:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(tabBtn, @selector(setEnabledBackgroundColor:), [UIColor clearColor]);
-    }
-    if ([tabBtn respondsToSelector:@selector(setUnderlyingColor:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(tabBtn, @selector(setUnderlyingColor:), [UIColor clearColor]);
-    }
-    Ivar indIvar = class_getInstanceVariable([tabBtn class], "_selectionIndicator");
-    if (indIvar != NULL) {
-        UIView *ind = object_getIvar(tabBtn, indIvar);
-        if ([ind isKindOfClass:[UIView class]]) {
-            ind.hidden = YES;
-            ind.alpha = 0.0;
+    UIColor *enBg = GMGetObjectIvar(tabBtn, "_enabledBackgroundColor");
+    if ([enBg isKindOfClass:[UIColor class]] && ![enBg isEqual:[UIColor clearColor]]) {
+        if ([tabBtn respondsToSelector:@selector(setFlatButtonHasOpaqueBackground:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(tabBtn, @selector(setFlatButtonHasOpaqueBackground:), NO);
+        }
+        if ([tabBtn respondsToSelector:@selector(setEnabledBackgroundColor:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(tabBtn, @selector(setEnabledBackgroundColor:), [UIColor clearColor]);
+        }
+        if ([tabBtn respondsToSelector:@selector(setUnderlyingColor:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(tabBtn, @selector(setUnderlyingColor:), [UIColor clearColor]);
         }
     }
-    Ivar inkIvar = class_getInstanceVariable([tabBtn class], "_inkView");
-    if (inkIvar != NULL) {
-        UIView *ink = object_getIvar(tabBtn, inkIvar);
-        if ([ink isKindOfClass:[UIView class]]) {
-            ink.hidden = YES;
-        }
+    UIView *ind = GMGetObjectIvar(tabBtn, "_selectionIndicator");
+    if ([ind isKindOfClass:[UIView class]]) {
+        ind.hidden = YES;
+        ind.alpha = 0.0;
+    }
+    UIView *ink = GMGetObjectIvar(tabBtn, "_inkView");
+    if ([ink isKindOfClass:[UIView class]]) {
+        ink.hidden = YES;
     }
     for (UIView *sub in v.subviews) {
         if (![sub isKindOfClass:[UILabel class]] && ![sub isKindOfClass:[UIImageView class]]) {
@@ -2107,6 +2096,15 @@ static void GMStripQTMTabButtonBackground(id tabBtn) {
             }
         }
     }
+}
+
+static void GMStripQTMTabButtonBackground(id tabBtn) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || ![tabBtn isKindOfClass:[UIView class]]) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMStripQTMTabButtonBackgroundCore(tabBtn);
+    gGMGlassReentryDepth--;
 }
 
 static void GMAnimateTabSelectionLens(UIView *tabBar, BOOL animated) {
@@ -2122,7 +2120,7 @@ static void GMAnimateTabSelectionLens(UIView *tabBar, BOOL animated) {
     NSArray *buttons = (btnsIvar != NULL) ? object_getIvar(tabBar, btnsIvar) : nil;
     UIButton *selectedBtn = nil;
     for (id obj in buttons) {
-        if ([obj isKindOfClass:[UIControl class]] && [(UIControl *)obj isSelected]) {
+        if ([obj isKindOfClass:[UIControl class]] && ![(UIView *)obj isHidden] && [(UIControl *)obj isSelected]) {
             selectedBtn = (UIButton *)obj;
             break;
         }
@@ -2157,9 +2155,14 @@ static void GMAnimateTabSelectionLens(UIView *tabBar, BOOL animated) {
 
 static void hook_AZBottomTabBar_layout(id self, SEL _cmd) {
     orig_AZBottomTabBar_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *bar = (UIView *)self;
     CGRect bounds = bar.bounds;
     if (bounds.size.width < 120.0 || bounds.size.height < 40.0) {
+        gGMGlassReentryDepth--;
         return;
     }
 
@@ -2204,10 +2207,34 @@ static void hook_AZBottomTabBar_layout(id self, SEL _cmd) {
         [bar sendSubviewToBack:capsule];
     }
 
+    /* Hide Contribute tab button visually while keeping _tabItems/_tabButtons indices 100% aligned! */
     Ivar btnsIvar = class_getInstanceVariable([self class], "_tabButtons");
     NSArray *buttons = (btnsIvar != NULL) ? object_getIvar(self, btnsIvar) : nil;
-    NSUInteger count = [buttons count];
+    Ivar itemsIvar = class_getInstanceVariable([self class], "_tabItems");
+    NSArray *items = (itemsIvar != NULL) ? object_getIvar(self, itemsIvar) : nil;
 
+    NSMutableArray *visibleButtons = [NSMutableArray arrayWithCapacity:[buttons count]];
+    for (NSUInteger i = 0; i < [buttons count]; i++) {
+        id obj = buttons[i];
+        if (![obj isKindOfClass:[UIView class]]) {
+            continue;
+        }
+        UIView *btn = (UIView *)obj;
+        id item = (items != nil && i < [items count]) ? items[i] : nil;
+        if ([buttons count] > 2 && GMIsContributeTabItem(self, item)) {
+            btn.hidden = YES;
+            btn.alpha = 0.0;
+            btn.userInteractionEnabled = NO;
+            btn.frame = CGRectZero;
+        } else {
+            btn.hidden = NO;
+            btn.alpha = 1.0;
+            btn.userInteractionEnabled = YES;
+            [visibleButtons addObject:btn];
+        }
+    }
+
+    NSUInteger count = [visibleButtons count];
     /* Compact sleek floating glass capsule (like Apple Maps bottom floating pill!) */
     CGFloat safeBottom = bar.safeAreaInsets.bottom;
     CGFloat capsuleH = 56.0;
@@ -2225,23 +2252,24 @@ static void hook_AZBottomTabBar_layout(id self, SEL _cmd) {
         CGFloat innerPad = 6.0;
         CGFloat itemW = (capsuleW - innerPad * 2.0) / (CGFloat)count;
         for (NSUInteger i = 0; i < count; i++) {
-            id obj = buttons[i];
-            if ([obj isKindOfClass:[UIView class]]) {
-                UIView *btn = (UIView *)obj;
-                GMStripQTMTabButtonBackground(btn);
-                btn.frame = CGRectMake(capsule.frame.origin.x + innerPad + itemW * (CGFloat)i,
-                                       capsule.frame.origin.y,
-                                       itemW,
-                                       capsuleH);
-            }
+            UIView *btn = visibleButtons[i];
+            GMStripQTMTabButtonBackgroundCore(btn);
+            btn.frame = CGRectMake(capsule.frame.origin.x + innerPad + itemW * (CGFloat)i,
+                                   capsule.frame.origin.y,
+                                   itemW,
+                                   capsuleH);
         }
     }
 
     GMAnimateTabSelectionLens(bar, NO);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZBottomTabBar_setSelected(id self, SEL _cmd, id item) {
     orig_AZBottomTabBar_setSelected(self, _cmd, item);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     GMTriggerLightHaptic();
     GMAnimateTabSelectionLens((UIView *)self, YES);
 }
@@ -2251,14 +2279,13 @@ static void hook_AZTabBtn_layout(id self, SEL _cmd) {
     GMStripQTMTabButtonBackground(self);
 }
 
-static void hook_AZTabBtn_setBg(id self, SEL _cmd, id color) {
-    (void)color;
-    orig_AZTabBtn_setBg(self, _cmd, [UIColor clearColor]);
-}
-
 static void hook_AZTabBtn_updateTint(id self, SEL _cmd) {
     orig_AZTabBtn_updateTint(self, _cmd);
-    GMStripQTMTabButtonBackground(self);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMStripQTMTabButtonBackgroundCore(self);
     UIControl *btn = (UIControl *)self;
     UIColor *tint = btn.selected ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
     btn.tintColor = tint;
@@ -2266,15 +2293,21 @@ static void hook_AZTabBtn_updateTint(id self, SEL _cmd) {
         [(UIButton *)btn setTitleColor:tint forState:UIControlStateNormal];
         [(UIButton *)btn setTitleColor:[UIColor systemBlueColor] forState:UIControlStateSelected];
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZTabBtn_setSelected(id self, SEL _cmd, BOOL selected) {
     orig_AZTabBtn_setSelected(self, _cmd, selected);
-    GMStripQTMTabButtonBackground(self);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
+    GMStripQTMTabButtonBackgroundCore(self);
     UIView *v = (UIView *)self;
     if (selected && v.superview != nil) {
         GMAnimateTabSelectionLens(v.superview, YES);
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZTabBtn_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
@@ -2289,7 +2322,6 @@ static void hook_AZTabBtn_setHighlighted(id self, SEL _cmd, BOOL highlighted) {
 static void (*orig_GMCSCell_layout)(id, SEL) = NULL;
 static void (*orig_AZContainmentWrapper_layout)(id, SEL) = NULL;
 static void (*orig_AZPKContainment_layout)(id, SEL) = NULL;
-static void (*orig_AZPKContainment_updateLayer)(id, SEL) = NULL;
 static void (*orig_GDSContainmentBg_apply)(id, SEL, id) = NULL;
 static void (*orig_GDSContainmentSolid_setFill)(id, SEL, id) = NULL;
 static void (*orig_GDSContainmentDivider_layout)(id, SEL) = NULL;
@@ -2297,88 +2329,77 @@ static void (*orig_GDSNavHeader_layout)(id, SEL) = NULL;
 
 static void hook_GMCSCell_layout(id self, SEL _cmd) {
     orig_GMCSCell_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || ![self isKindOfClass:[UICollectionViewCell class]]) {
+        return;
+    }
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
     if (!GMViewHasGlassSheetAncestor(cell)) {
         return;
     }
+    gGMGlassReentryDepth++;
     if (GMColorMatchesOpaqueNeutral(cell.backgroundColor, cell.traitCollection)) {
         cell.backgroundColor = [UIColor clearColor];
     }
     if (GMColorMatchesOpaqueNeutral(cell.contentView.backgroundColor, cell.traitCollection)) {
         cell.contentView.backgroundColor = [UIColor clearColor];
     }
-    Ivar bgImgIvar = class_getInstanceVariable([self class], "_backgroundImageView");
-    if (bgImgIvar != NULL) {
-        UIImageView *bgImg = object_getIvar(self, bgImgIvar);
-        if ([bgImg isKindOfClass:[UIImageView class]] && bgImg.image == nil &&
-            GMColorMatchesOpaqueNeutral(bgImg.backgroundColor, cell.traitCollection)) {
-            bgImg.backgroundColor = [UIColor clearColor];
+    UIImageView *bgImg = GMGetObjectIvar(self, "_backgroundImageView");
+    if ([bgImg isKindOfClass:[UIImageView class]] && bgImg.image == nil &&
+        GMColorMatchesOpaqueNeutral(bgImg.backgroundColor, cell.traitCollection)) {
+        bgImg.backgroundColor = [UIColor clearColor];
+    }
+    UIView *inner = GMGetObjectIvar(self, "_innerContentView");
+    if ([inner isKindOfClass:[UIView class]]) {
+        if (GMColorMatchesOpaqueNeutral(inner.backgroundColor, cell.traitCollection)) {
+            inner.backgroundColor = [UIColor clearColor];
         }
     }
-    Ivar innerIvar = class_getInstanceVariable([self class], "_innerContentView");
-    if (innerIvar != NULL) {
-        UIView *inner = object_getIvar(self, innerIvar);
-        if ([inner isKindOfClass:[UIView class]]) {
-            if (GMColorMatchesOpaqueNeutral(inner.backgroundColor, cell.traitCollection)) {
-                inner.backgroundColor = [UIColor clearColor];
-            }
-        }
+    UIView *div = GMGetObjectIvar(self, "_dividerView");
+    if ([div isKindOfClass:[UIView class]]) {
+        div.backgroundColor = [UIColor separatorColor];
+        div.alpha = 0.28;
     }
-    Ivar divIvar = class_getInstanceVariable([self class], "_dividerView");
-    if (divIvar != NULL) {
-        UIView *div = object_getIvar(self, divIvar);
-        if ([div isKindOfClass:[UIView class]]) {
-            div.backgroundColor = [UIColor separatorColor];
-            div.alpha = 0.28;
-        }
-    }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZContainmentWrapper_layout(id self, SEL _cmd) {
     orig_AZContainmentWrapper_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     if (GMColorMatchesOpaqueNeutral(v.backgroundColor, v.traitCollection)) {
         v.backgroundColor = [UIColor clearColor];
     }
-    Ivar cIvar = class_getInstanceVariable([self class], "_containmentView");
-    if (cIvar != NULL) {
-        UIView *cv = object_getIvar(self, cIvar);
-        if ([cv isKindOfClass:[UIView class]] &&
-            GMColorMatchesOpaqueNeutral(cv.backgroundColor, v.traitCollection)) {
-            cv.backgroundColor = GMAppleInsetCardColor();
-            cv.layer.cornerRadius = 20.0;
-            cv.layer.cornerCurve = kCACornerCurveContinuous;
-            cv.clipsToBounds = YES;
-        }
+    UIView *cv = GMGetObjectIvar(self, "_containmentView");
+    if ([cv isKindOfClass:[UIView class]] &&
+        GMColorMatchesOpaqueNeutral(cv.backgroundColor, v.traitCollection)) {
+        cv.backgroundColor = GMAppleInsetCardColor();
+        cv.layer.cornerRadius = 20.0;
+        cv.layer.cornerCurve = kCACornerCurveContinuous;
+        cv.clipsToBounds = YES;
     }
+    gGMGlassReentryDepth--;
 }
 
 static void GMStylePKContainment(UIView *v) {
-    if (v == nil) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || v == nil) {
         return;
     }
-    Ivar shIvar = class_getInstanceVariable([v class], "_shapeLayer");
-    if (shIvar != NULL) {
-        CAShapeLayer *sl = object_getIvar(v, shIvar);
-        if ([sl isKindOfClass:[CAShapeLayer class]] && sl.fillColor != NULL) {
-            UIColor *fc = [UIColor colorWithCGColor:sl.fillColor];
-            if (GMColorMatchesOpaqueNeutral(fc, v.traitCollection)) {
-                sl.fillColor = [GMAppleInsetCardColor() resolvedColorWithTraitCollection:v.traitCollection].CGColor;
-            }
+    gGMGlassReentryDepth++;
+    CAShapeLayer *sl = GMGetObjectIvar(v, "_shapeLayer");
+    if ([sl isKindOfClass:[CAShapeLayer class]] && sl.fillColor != NULL) {
+        UIColor *fc = [UIColor colorWithCGColor:sl.fillColor];
+        if (GMColorMatchesOpaqueNeutral(fc, v.traitCollection)) {
+            sl.fillColor = [GMAppleInsetCardColor() resolvedColorWithTraitCollection:v.traitCollection].CGColor;
         }
     }
-    if (GMColorMatchesOpaqueNeutral(v.backgroundColor, v.traitCollection)) {
-        v.backgroundColor = GMAppleInsetCardColor();
-    }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZPKContainment_layout(id self, SEL _cmd) {
     orig_AZPKContainment_layout(self, _cmd);
-    GMStylePKContainment((UIView *)self);
-}
-
-static void hook_AZPKContainment_updateLayer(id self, SEL _cmd) {
-    orig_AZPKContainment_updateLayer(self, _cmd);
     GMStylePKContainment((UIView *)self);
 }
 
@@ -2414,38 +2435,34 @@ static void hook_GDSContainmentDivider_layout(id self, SEL _cmd) {
 
 static void hook_GDSNavHeader_layout(id self, SEL _cmd) {
     orig_GDSNavHeader_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
-    Ivar closeIvar = class_getInstanceVariable([self class], "_closeButton");
-    if (closeIvar != NULL) {
-        UIView *closeBtn = object_getIvar(self, closeIvar);
-        if ([closeBtn isKindOfClass:[UIView class]] && closeBtn.bounds.size.height >= 24.0) {
-            const char *cn = class_getName([closeBtn class]);
-            if (cn == NULL || strcmp(cn, "GDSAdaptableButton") != 0) {
-                GMClearMaterialBackingLayers(closeBtn);
-                GMEnsureGlassBackdrop(closeBtn, YES, nil, closeBtn.bounds.size.height * 0.5);
-            }
+    UIView *closeBtn = GMGetObjectIvar(self, "_closeButton");
+    if ([closeBtn isKindOfClass:[UIView class]] && closeBtn.bounds.size.height >= 24.0) {
+        const char *cn = class_getName([closeBtn class]);
+        if (cn == NULL || strcmp(cn, "GDSAdaptableButton") != 0) {
+            GMClearMaterialBackingLayers(closeBtn);
+            GMEnsureGlassBackdrop(closeBtn, YES, nil, closeBtn.bounds.size.height * 0.5);
         }
     }
-    Ivar secIvar = class_getInstanceVariable([self class], "_secondaryButton");
-    if (secIvar != NULL) {
-        UIView *secBtn = object_getIvar(self, secIvar);
-        if ([secBtn isKindOfClass:[UIView class]] && secBtn.bounds.size.height >= 24.0) {
-            const char *cn = class_getName([secBtn class]);
-            if (cn == NULL || strcmp(cn, "GDSAdaptableButton") != 0) {
-                GMClearMaterialBackingLayers(secBtn);
-                GMEnsureGlassBackdrop(secBtn, YES, nil, secBtn.bounds.size.height * 0.5);
-            }
+    UIView *secBtn = GMGetObjectIvar(self, "_secondaryButton");
+    if ([secBtn isKindOfClass:[UIView class]] && secBtn.bounds.size.height >= 24.0) {
+        const char *cn = class_getName([secBtn class]);
+        if (cn == NULL || strcmp(cn, "GDSAdaptableButton") != 0) {
+            GMClearMaterialBackingLayers(secBtn);
+            GMEnsureGlassBackdrop(secBtn, YES, nil, secBtn.bounds.size.height * 0.5);
         }
     }
-    Ivar divIvar = class_getInstanceVariable([self class], "_bottomDivider");
-    if (divIvar != NULL) {
-        UIView *div = object_getIvar(self, divIvar);
-        if ([div isKindOfClass:[UIView class]]) {
-            div.backgroundColor = [UIColor separatorColor];
-            div.alpha = 0.28;
-        }
+    UIView *div = GMGetObjectIvar(self, "_bottomDivider");
+    if ([div isKindOfClass:[UIView class]]) {
+        div.backgroundColor = [UIColor separatorColor];
+        div.alpha = 0.28;
     }
+    gGMGlassReentryDepth--;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2468,50 +2485,56 @@ static void (*orig_AZGeminiNudge_layout)(id, SEL) = NULL;
 
 static void hook_AZDirHeader_layout(id self, SEL _cmd) {
     orig_AZDirHeader_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
-    Ivar shadowIvar = class_getInstanceVariable([self class], "_shadowView");
-    if (shadowIvar != NULL) {
-        UIView *shadow = object_getIvar(self, shadowIvar);
-        if ([shadow isKindOfClass:[UIView class]]) {
-            shadow.hidden = YES;
-        }
+    UIView *shadow = GMGetObjectIvar(self, "_shadowView");
+    if ([shadow isKindOfClass:[UIView class]]) {
+        shadow.hidden = YES;
     }
-    Ivar divIvar = class_getInstanceVariable([self class], "_bottomDividerView");
-    if (divIvar != NULL) {
-        UIView *div = object_getIvar(self, divIvar);
-        if ([div isKindOfClass:[UIView class]]) {
-            div.backgroundColor = [UIColor separatorColor];
-            div.alpha = 0.25;
-        }
+    UIView *div = GMGetObjectIvar(self, "_bottomDividerView");
+    if ([div isKindOfClass:[UIView class]]) {
+        div.backgroundColor = [UIColor separatorColor];
+        div.alpha = 0.25;
     }
     UIVisualEffectView *gv = GMEnsureGlassBackdrop(v, NO, nil, 30.0);
     if (gv != nil) {
         gv.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     }
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZDirTextFieldContainer_layout(id self, SEL _cmd) {
     orig_AZDirTextFieldContainer_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZDirTextField_layout(id self, SEL _cmd) {
     orig_AZDirTextField_layout(self, _cmd);
-    Ivar bgIvar = class_getInstanceVariable([self class], "_backgroundView");
-    if (bgIvar != NULL) {
-        UIView *bg = object_getIvar(self, bgIvar);
-        if ([bg isKindOfClass:[UIView class]]) {
-            bg.backgroundColor = GMAppleFieldFillColor();
-            bg.layer.cornerRadius = 15.0;
-            bg.layer.cornerCurve = kCACornerCurveContinuous;
-            bg.layer.borderWidth = 0.0;
-        }
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
     }
+    gGMGlassReentryDepth++;
+    UIView *bg = GMGetObjectIvar(self, "_backgroundView");
+    if ([bg isKindOfClass:[UIView class]]) {
+        bg.backgroundColor = GMAppleFieldFillColor();
+        bg.layer.cornerRadius = 15.0;
+        bg.layer.cornerCurve = kCACornerCurveContinuous;
+        bg.layer.borderWidth = 0.0;
+    }
+    gGMGlassReentryDepth--;
 }
 
 /* Maps Google Maps travelMode enum -> Apple Maps SF Symbols */
@@ -2547,9 +2570,11 @@ static void hook_AZTravelModeCtrl_setImages(id self, SEL _cmd, id button, int mo
 
 /* Renders Apple Maps' segmented Liquid Glass capsule track + sliding glass pill (Image 15!) */
 static void GMStyleTravelModeSegmentedTrack(UIView *ctrl, UIView *targetBtn, BOOL animated) {
-    if (ctrl == nil || ctrl.bounds.size.width < 120.0 || ctrl.bounds.size.height < 28.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        ctrl == nil || ctrl.bounds.size.width < 120.0 || ctrl.bounds.size.height < 28.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     ctrl.backgroundColor = [UIColor clearColor];
     CGRect trackRect = CGRectInset(ctrl.bounds, 10.0, 2.0);
     if (trackRect.size.height < 28.0) {
@@ -2557,9 +2582,9 @@ static void GMStyleTravelModeSegmentedTrack(UIView *ctrl, UIView *targetBtn, BOO
     }
     GMEnsureGlassBackdropInRect(ctrl, trackRect, NO, GMAppleModeTrackTintColor(), trackRect.size.height * 0.5);
 
-    Ivar indIvar = class_getInstanceVariable([ctrl class], "_selectionIndicator");
-    UIView *ind = (indIvar != NULL) ? object_getIvar(ctrl, indIvar) : nil;
+    UIView *ind = GMGetObjectIvar(ctrl, "_selectionIndicator");
     if (![ind isKindOfClass:[UIView class]]) {
+        gGMGlassReentryDepth--;
         return;
     }
     ind.backgroundColor = GMAppleModeSelectedPillColor();
@@ -2567,12 +2592,13 @@ static void GMStyleTravelModeSegmentedTrack(UIView *ctrl, UIView *targetBtn, BOO
     ind.clipsToBounds = YES;
 
     if (targetBtn == nil) {
-        Ivar btnsIvar = class_getInstanceVariable([ctrl class], "_buttons");
-        NSArray *btns = (btnsIvar != NULL) ? object_getIvar(ctrl, btnsIvar) : nil;
-        for (id b in btns) {
-            if ([b isKindOfClass:[UIControl class]] && [(UIControl *)b isSelected]) {
-                targetBtn = (UIView *)b;
-                break;
+        NSArray *btns = GMGetObjectIvar(ctrl, "_buttons");
+        if ([btns isKindOfClass:[NSArray class]]) {
+            for (id b in btns) {
+                if ([b isKindOfClass:[UIControl class]] && [(UIControl *)b isSelected]) {
+                    targetBtn = (UIView *)b;
+                    break;
+                }
             }
         }
     }
@@ -2596,6 +2622,7 @@ static void GMStyleTravelModeSegmentedTrack(UIView *ctrl, UIView *targetBtn, BOO
         }
     }
     GMRemapTealForegroundsToAppleBlue(ctrl, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZTravelModeCtrl_layout(id self, SEL _cmd) {
@@ -2614,27 +2641,27 @@ static void hook_AZTravelModeCtrl_setIndicator(id self, SEL _cmd, id button) {
 /* Transforms MDCTabBarView (used for Directions route mode strip: 29 phút | 28 phút | 1 giờ 31)
  * from Material Teal underline -> Apple Maps segmented Liquid Glass capsule track! */
 static void GMUpdateMDCTabBarCapsule(UIView *tabBar, BOOL animated) {
-    if (tabBar == nil || tabBar.bounds.size.width < 120.0 || tabBar.bounds.size.height < 28.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        tabBar == nil || tabBar.bounds.size.width < 120.0 || tabBar.bounds.size.height < 28.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     tabBar.backgroundColor = [UIColor clearColor];
-    if ([tabBar respondsToSelector:@selector(setBottomDividerColor:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(tabBar, @selector(setBottomDividerColor:), [UIColor clearColor]);
+    UIView *bdiv = GMGetObjectIvar(tabBar, "_bottomDividerView");
+    if ([bdiv isKindOfClass:[UIView class]]) {
+        bdiv.hidden = YES;
     }
-    Ivar scrollIvar = class_getInstanceVariable([tabBar class], "_scrollView");
-    UIScrollView *sv = (scrollIvar != NULL) ? object_getIvar(tabBar, scrollIvar) : nil;
+    UIScrollView *sv = GMGetObjectIvar(tabBar, "_scrollView");
     if (![sv isKindOfClass:[UIScrollView class]]) {
+        gGMGlassReentryDepth--;
         return;
     }
     sv.backgroundColor = [UIColor clearColor];
 
     /* Hide Google's built-in glass overlay if present so we draw one unified Apple track */
-    Ivar gIvar = class_getInstanceVariable([tabBar class], "_glassEffectView");
-    if (gIvar != NULL) {
-        UIView *gv = object_getIvar(tabBar, gIvar);
-        if ([gv isKindOfClass:[UIView class]]) {
-            gv.hidden = YES;
-        }
+    UIView *gv = GMGetObjectIvar(tabBar, "_glassEffectView");
+    if ([gv isKindOfClass:[UIView class]]) {
+        gv.hidden = YES;
     }
 
     CGRect trackRect = CGRectInset(tabBar.bounds, 12.0, 4.0);
@@ -2649,9 +2676,12 @@ static void GMUpdateMDCTabBarCapsule(UIView *tabBar, BOOL animated) {
         if (cn != NULL && strcmp(cn, "MDCTabBarViewItemView") == 0) {
             Ivar selIvar = class_getInstanceVariable([sub class], "_selected");
             if (selIvar != NULL) {
-                BOOL isSel = *((const BOOL *)(((const char *)sub) + ivar_getOffset(selIvar)));
-                if (isSel) {
-                    selectedItemView = sub;
+                const char *enc = ivar_getTypeEncoding(selIvar);
+                if (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) {
+                    BOOL isSel = *((const BOOL *)(((const char *)sub) + ivar_getOffset(selIvar)));
+                    if (isSel) {
+                        selectedItemView = sub;
+                    }
                 }
             }
             GMRemapTealForegroundsToAppleBlue(sub, 0);
@@ -2698,6 +2728,7 @@ static void GMUpdateMDCTabBarCapsule(UIView *tabBar, BOOL animated) {
     } else {
         pill.alpha = 0.0;
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_MDCTabBarView_layout(id self, SEL _cmd) {
@@ -2774,12 +2805,15 @@ static void hook_GMSNavHeader_layout(id self, SEL _cmd) {
 /* Floating detached dark refractive Liquid Glass maneuver card (Apple Maps Nav!) */
 static void hook_GMSNavHeaderBanner_layout(id self, SEL _cmd) {
     orig_GMSNavHeaderBanner_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
 
-    Ivar bgIvar = class_getInstanceVariable([self class], "_backgroundView");
-    UIView *bgV = (bgIvar != NULL) ? object_getIvar(self, bgIvar) : nil;
+    UIView *bgV = GMGetObjectIvar(self, "_backgroundView");
     if ([bgV isKindOfClass:[UIView class]]) {
         bgV.backgroundColor = [UIColor clearColor];
         GMStripMaterialShadows(bgV);
@@ -2793,47 +2827,42 @@ static void hook_GMSNavHeaderBanner_layout(id self, SEL _cmd) {
         GMEnsureGlassBackdropInRect(v, cardRect, NO, GMAppleNavManeuverTintColor(), 28.0);
     }
 
-    Ivar nextIvar = class_getInstanceVariable([self class], "_nextStepView");
-    UIView *nextV = (nextIvar != NULL) ? object_getIvar(self, nextIvar) : nil;
+    UIView *nextV = GMGetObjectIvar(self, "_nextStepView");
     if ([nextV isKindOfClass:[UIView class]] && !nextV.hidden) {
         nextV.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.42];
         nextV.layer.cornerRadius = 18.0;
         nextV.layer.cornerCurve = kCACornerCurveContinuous;
         nextV.clipsToBounds = YES;
     }
+    gGMGlassReentryDepth--;
 }
 
 /* Clears AZCBackgroundLayerManager's opaque black card and floats native Liquid Glass ETA tray! */
 static void hook_GMSNavFooterContainer_layout(id self, SEL _cmd) {
     orig_GMSNavFooterContainer_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
     UIView *v = (UIView *)self;
     if (v.bounds.size.width < 120.0 || v.bounds.size.height < 48.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     v.backgroundColor = [UIColor clearColor];
     GMStripMaterialShadows(v);
 
     /* Neutralize AZCBackgroundLayerManager._backgroundLayer & _shadowLayer (solid black bug in Image 7!) */
-    Ivar mgrIvar = class_getInstanceVariable([self class], "_backgroundLayerManager");
-    if (mgrIvar != NULL) {
-        id mgr = object_getIvar(self, mgrIvar);
-        if (mgr != nil) {
-            Ivar bgLIvar = class_getInstanceVariable([mgr class], "_backgroundLayer");
-            if (bgLIvar != NULL) {
-                CAShapeLayer *bl = object_getIvar(mgr, bgLIvar);
-                if ([bl isKindOfClass:[CALayer class]]) {
-                    bl.fillColor = NULL;
-                    bl.hidden = YES;
-                }
-            }
-            Ivar shLIvar = class_getInstanceVariable([mgr class], "_shadowLayer");
-            if (shLIvar != NULL) {
-                CALayer *sl = object_getIvar(mgr, shLIvar);
-                if ([sl isKindOfClass:[CALayer class]]) {
-                    sl.hidden = YES;
-                    sl.shadowOpacity = 0.0f;
-                }
-            }
+    id mgr = GMGetObjectIvar(self, "_backgroundLayerManager");
+    if (mgr != nil) {
+        CAShapeLayer *bl = GMGetObjectIvar(mgr, "_backgroundLayer");
+        if ([bl isKindOfClass:[CALayer class]]) {
+            bl.fillColor = NULL;
+            bl.hidden = YES;
+        }
+        CALayer *sl = GMGetObjectIvar(mgr, "_shadowLayer");
+        if ([sl isKindOfClass:[CALayer class]]) {
+            sl.hidden = YES;
+            sl.shadowOpacity = 0.0f;
         }
     }
 
@@ -2842,16 +2871,20 @@ static void hook_GMSNavFooterContainer_layout(id self, SEL _cmd) {
                                    fmax(0.0, v.bounds.size.height - 6.0));
     GMEnsureGlassBackdropInRect(v, glassFrame, NO, nil, 34.0);
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_GMSNFooterControls_layout(id self, SEL _cmd) {
     orig_GMSNFooterControls_layout(self, _cmd);
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0) {
+        return;
+    }
+    gGMGlassReentryDepth++;
     UIView *v = (UIView *)self;
     v.backgroundColor = [UIColor clearColor];
 
     /* Style Exit button as vibrant Apple coral-red pill */
-    Ivar exitIvar = class_getInstanceVariable([self class], "_exitButton");
-    UIView *exitBtn = (exitIvar != NULL) ? object_getIvar(self, exitIvar) : nil;
+    UIView *exitBtn = GMGetObjectIvar(self, "_exitButton");
     if ([exitBtn isKindOfClass:[UIView class]] && exitBtn.bounds.size.height >= 28.0) {
         GMClearMaterialBackingLayers(exitBtn);
         exitBtn.backgroundColor = GMAppleRedExitColor();
@@ -2867,18 +2900,16 @@ static void hook_GMSNFooterControls_layout(id self, SEL _cmd) {
     /* Style circular Gemini / Overview / Menu buttons inside nav footer as interactive Liquid Glass */
     const char *circleIvars[] = { "_geminiButton", "_overviewButton", "_menuButton" };
     for (size_t i = 0; i < 3; i++) {
-        Ivar iv = class_getInstanceVariable([self class], circleIvars[i]);
-        if (iv != NULL) {
-            UIView *btn = object_getIvar(self, iv);
-            if ([btn isKindOfClass:[UIView class]] && !btn.hidden && btn.bounds.size.height >= 28.0) {
-                GMClearMaterialBackingLayers(btn);
-                CGFloat r = btn.bounds.size.height * 0.5;
-                btn.layer.cornerRadius = r;
-                btn.layer.cornerCurve = kCACornerCurveContinuous;
-                GMEnsureGlassBackdrop(btn, YES, nil, r);
-            }
+        UIView *btn = GMGetObjectIvar(self, circleIvars[i]);
+        if ([btn isKindOfClass:[UIView class]] && !btn.hidden && btn.bounds.size.height >= 28.0) {
+            GMClearMaterialBackingLayers(btn);
+            CGFloat r = btn.bounds.size.height * 0.5;
+            btn.layer.cornerRadius = r;
+            btn.layer.cornerCurve = kCACornerCurveContinuous;
+            GMEnsureGlassBackdrop(btn, YES, nil, r);
         }
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_GMSNavMenuVC_viewDidLoad(id self, SEL _cmd) {
@@ -2897,9 +2928,11 @@ static void hook_GMSNavMenuVC_viewDidLoad(id self, SEL _cmd) {
 }
 
 static void GMStyleNavOverlayCircleButton(UIView *btn) {
-    if (btn == nil || btn.bounds.size.width < 28.0 || btn.bounds.size.height < 28.0) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 ||
+        btn == nil || btn.bounds.size.width < 28.0 || btn.bounds.size.height < 28.0) {
         return;
     }
+    gGMGlassReentryDepth++;
     GMClearMaterialBackingLayers(btn);
     CGFloat radius = fmin(btn.bounds.size.width, btn.bounds.size.height) * 0.5;
     btn.layer.cornerRadius = radius;
@@ -2909,6 +2942,7 @@ static void GMStyleNavOverlayCircleButton(UIView *btn) {
         btn.tintColor = [UIColor labelColor];
         GMApplyAppleSymbolToButtonIfMatched((UIButton *)btn, GMJoinedLabelHint(btn), 20.0, UIImageSymbolWeightMedium);
     }
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZNavRoundOverlayBtn_layout(id self, SEL _cmd) {
@@ -2918,6 +2952,12 @@ static void hook_AZNavRoundOverlayBtn_layout(id self, SEL _cmd) {
 
 static void hook_GMSNOverlayBtn_layout(id self, SEL _cmd) {
     orig_GMSNOverlayBtn_layout(self, _cmd);
+    static Class sNavRoundClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ sNavRoundClass = objc_getClass("AZNavRoundOverlayButton"); });
+    if (sNavRoundClass != Nil && [self isKindOfClass:sNavRoundClass]) {
+        return; /* Styled once after AZNavRoundOverlayButton finishes layoutSubviews */
+    }
     GMStyleNavOverlayCircleButton((UIView *)self);
 }
 
@@ -2936,9 +2976,10 @@ static void (*orig_AZDirSearchInProgress_layout)(id, SEL) = NULL;
 static void (*orig_AZSuggestInput_layout)(id, SEL) = NULL;
 
 static void GMStyleLiquidGlassModalVC(UIViewController *vc) {
-    if (vc == nil || !vc.isViewLoaded) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || vc == nil || !vc.isViewLoaded) {
         return;
     }
+    gGMGlassReentryDepth++;
     UIView *v = vc.view;
     v.backgroundColor = [UIColor clearColor];
     v.layer.cornerRadius = 36.0;
@@ -2954,12 +2995,14 @@ static void GMStyleLiquidGlassModalVC(UIViewController *vc) {
         }
     }
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void GMStyleLiquidGlassSearchScreenVC(UIViewController *vc) {
-    if (vc == nil || !vc.isViewLoaded) {
+    if (![NSThread isMainThread] || gGMGlassReentryDepth > 0 || vc == nil || !vc.isViewLoaded) {
         return;
     }
+    gGMGlassReentryDepth++;
     UIView *v = vc.view;
     v.backgroundColor = [UIColor clearColor];
     UIVisualEffectView *gv = GMEnsureGlassBackdrop(v, NO, nil, 0.0);
@@ -2978,6 +3021,7 @@ static void GMStyleLiquidGlassSearchScreenVC(UIViewController *vc) {
         }
     }
     GMClearOpaqueNeutralBackgrounds(v, 0);
+    gGMGlassReentryDepth--;
 }
 
 static void hook_AZSearchInProgress_layout(id self, SEL _cmd) {
@@ -3132,8 +3176,6 @@ void GMLiquidGlassUIInstall(void) {
         Class mdcChip = objc_getClass("MDCChipView");
         GMGlassReplaceInstance(mdcChip, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_MDCChip_layout, (IMP *)&orig_MDCChip_layout);
-        GMGlassReplaceInstance(mdcChip, @selector(updateBackgroundColor), "v16@0:8",
-                               (IMP)hook_MDCChip_updateBg, (IMP *)&orig_MDCChip_updateBg);
 
         Class labeledIcon = objc_getClass("AZLabeledIconButtonContentView");
         GMGlassReplaceInstance(labeledIcon, @selector(layoutSubviews), "v16@0:8",
@@ -3148,17 +3190,9 @@ void GMLiquidGlassUIInstall(void) {
         GMGlassReplaceInstance(mdcFAB, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_MDCFloatingButton_layout, (IMP *)&orig_MDCFloatingButton_layout);
 
-        Class mdcBtn = objc_getClass("MDCButton");
-        GMGlassReplaceInstance(mdcBtn, @selector(updateBackgroundColor), "v16@0:8",
-                               (IMP)hook_MDCButton_updateBg, (IMP *)&orig_MDCButton_updateBg);
-
         Class m3cBtn = objc_getClass("M3CButton");
         GMGlassReplaceInstance(m3cBtn, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_M3CButton_layout, (IMP *)&orig_M3CButton_layout);
-        GMGlassReplaceInstance(m3cBtn, @selector(updateColors), "v16@0:8",
-                               (IMP)hook_M3CButton_updateColors, (IMP *)&orig_M3CButton_updateColors);
-        GMGlassReplaceInstance(m3cBtn, @selector(updateShadows), "v16@0:8",
-                               (IMP)hook_M3CButton_updateShadows, (IMP *)&orig_M3CButton_updateShadows);
         GMGlassReplaceInstance(m3cBtn, @selector(setHighlighted:), "v20@0:8B16",
                                (IMP)hook_M3CButton_setHighlighted, (IMP *)&orig_M3CButton_setHighlighted);
 
@@ -3222,8 +3256,6 @@ void GMLiquidGlassUIInstall(void) {
                                (IMP)hook_AZTabItem_selectedIcon, (IMP *)&orig_AZTabItem_selectedIcon);
 
         Class tabBar = objc_getClass("AZBottomTabBar");
-        GMGlassReplaceInstance(tabBar, @selector(setTabItems:), "v24@0:8@16",
-                               (IMP)hook_AZBottomTabBar_setTabItems, (IMP *)&orig_AZBottomTabBar_setTabItems);
         GMGlassReplaceInstance(tabBar, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_AZBottomTabBar_layout, (IMP *)&orig_AZBottomTabBar_layout);
         GMGlassReplaceInstance(tabBar, @selector(setSelectedItem:), "v24@0:8@16",
@@ -3232,8 +3264,6 @@ void GMLiquidGlassUIInstall(void) {
         Class tabBtn = objc_getClass("AZBottomTabBarCenteredButton");
         GMGlassReplaceInstance(tabBtn, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_AZTabBtn_layout, (IMP *)&orig_AZTabBtn_layout);
-        GMGlassReplaceInstance(tabBtn, @selector(setBackgroundColor:), "v24@0:8@16",
-                               (IMP)hook_AZTabBtn_setBg, (IMP *)&orig_AZTabBtn_setBg);
         GMGlassReplaceInstance(tabBtn, @selector(updateTintColors), "v16@0:8",
                                (IMP)hook_AZTabBtn_updateTint, (IMP *)&orig_AZTabBtn_updateTint);
         GMGlassReplaceInstance(tabBtn, @selector(setSelected:), "v20@0:8B16",
@@ -3253,8 +3283,6 @@ void GMLiquidGlassUIInstall(void) {
         Class pkContain = objc_getClass("AZPKContainmentView");
         GMGlassReplaceInstance(pkContain, @selector(layoutSubviews), "v16@0:8",
                                (IMP)hook_AZPKContainment_layout, (IMP *)&orig_AZPKContainment_layout);
-        GMGlassReplaceInstance(pkContain, @selector(updateLayerConfiguration), "v16@0:8",
-                               (IMP)hook_AZPKContainment_updateLayer, (IMP *)&orig_AZPKContainment_updateLayer);
 
         Class containBg = objc_getClass("GDSContainmentSliceBackgroundDecorationView");
         GMGlassReplaceInstance(containBg, @selector(applyLayoutAttributes:), "v24@0:8@16",
